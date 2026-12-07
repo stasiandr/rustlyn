@@ -27,7 +27,8 @@ an item says otherwise.
 | `diff` | Unified diffs as git and code review services print them, and a Myers line diff. |
 | `deep` | A pool of threads with a deep stack, for the compiler's recursion on deeply nested code. |
 
-Thread-safety analysis (`RLN1001`–`RLN1003`) and the per-method failability
+Thread-safety analysis (`RLN1001`–`RLN1003`), the Morpeh ECS check of `Get` against
+the filter (`RLN2001`–`RLN2002`) and the per-method failability
 pass are part of `rustlyn-ide`'s diagnostics; `blast` and `fail` use them.
 
 The thread diagnostics report a pair of accesses only where nothing can be shown to
@@ -530,6 +531,10 @@ client/server pair. A host application adds those through traits:
   (for example "read from config X"), places where a value is set outside C#,
   places where a message arrives, and types bridged between projects. Providers
   live in `value::Project::edges`.
+- Rules over single files need no trait: `rustlyn-ide`'s `Semantic::query` answers
+  the type of an expression, the symbol a name binds to and the analyzers' findings
+  for any file of a compiled session (see "Rules of a host's own" in
+  [editor.md](editor.md)).
 - `value::symbols::Symbols` is the name index the graph uses. `IndexSymbols`
   implements it over `rustlyn-ide`'s project index; a host can supply its own
   to see members that source generators add.

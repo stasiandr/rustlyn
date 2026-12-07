@@ -65,7 +65,9 @@ mod quick_info;
 mod walk;
 
 pub use analyzers::AnalyzerDiagnostic;
+pub mod query;
 pub use inlay::{InlayHint, InlayHintKind, InlayHintOptions};
+pub use query::{FileQuery, SymbolInfo, TypeInfo};
 pub use quick_info::QuickInfo;
 
 // MARK: - navigation: types, bases, implementations, calls

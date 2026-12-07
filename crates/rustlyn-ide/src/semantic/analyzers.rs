@@ -24,6 +24,8 @@
 //! * [`threads`]: RLN1001 a field two threads touch with no lock between
 //!   them, RLN1002 Unity's main-thread API reached from a background
 //!   thread, RLN1003 a local every iteration of `Parallel.For` writes.
+//! * [`morpeh`]: RLN2001 a Morpeh `stash.Get(entity)` of a component the
+//!   entity's filter does not promise, RLN2002 one the filter excludes.
 //! * IDE0005, a `using` directive nothing needs, from
 //!   [`usings`](super::usings).
 //!
@@ -45,6 +47,7 @@ use super::{Resolved, Semantic, View};
 
 mod flow;
 mod members;
+mod morpeh;
 mod style;
 mod threads;
 
@@ -148,6 +151,7 @@ const ANALYZERS: &[Analyzer] = &[
     style::unnecessary_casts,
     unnecessary_usings,
     threads::threads,
+    morpeh::stash_gets,
 ];
 
 /// IDE0005: `using` directives nothing in the file needs, as

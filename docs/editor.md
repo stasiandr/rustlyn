@@ -183,6 +183,20 @@ table format is not stable between builds.
   loop, overlap each other. What the analysis cannot tell, such as a lock a caller holds
   or an ordering a protocol between methods gives (a `Barrier`, a flag a loop spins on),
   it does not report.
+  For Morpeh ECS there are RLN2001 and RLN2002: `stash.Get(entity)` throws when the
+  entity has no such component, in a release build too, so reading one that the
+  entity's filter does not have in `With<>` needs a check first (`Has`, or
+  `Get(entity, out var exists)`); RLN2002 is the case where the filter says
+  `Without<>` it. The entity is the filter's in `foreach (var e in filter)`, as
+  `filter.First()`, or as the `Entity` parameter of a private method all of whose calls
+  pass such an entity. A filter is known when it is only ever assigned a
+  `World.Filter.With<…>().Without<…>().Build()` chain. A check is `Has` (or the flag of
+  `Get(e, out var exists)`, or a local given such a condition) around the call or in an
+  earlier `if (…) continue;`, or a `Set`/`Add` of the component earlier in the
+  iteration, directly or in a method of the same type. Stashes the source generator
+  adds for `[IncludeStash(typeof(T))]` are known by the name it gives them.
+  `cargo run --release -p rustlyn-ide --example morpeh -- <root> [--cache <dir>]` lists them for a
+  whole project.
 * `rln_signatures`: overloads of the call being typed, the matching one and the
   parameter under the cursor, including for a call that does not bind yet (then the
   methods are asked of the type left of the dot).
@@ -260,6 +274,45 @@ syntactic ones work before compilation.
 
 Where behaviour differs from Roslyn in details, the documentation of the module that
 implements it says so.
+
+## Rules of a host's own
+
+A program that wants to check a project against conventions of its own asks a compiled
+session in Rust, the way a Roslyn analyzer asks a `SemanticModel`.
+`Semantic::query(path)` gives a `FileQuery` over one file of the compilation (a file
+outside it is refused with `Refusal::NotCompiled`), and `Semantic::paths()` lists them:
+
+| Call | Answer |
+|---|---|
+| `root()`, `text()` | the syntax tree the compilation uses, and its text; spans are UTF-8 bytes into it |
+| `type_of(node)` | `TypeInfo`: `display` (`List<int>`), `full_name`, `bases` (nearest first, to `System.Object`), `interfaces` (all of them), and `derives_from("UnityEngine.Object")` |
+| `symbol_of(node)` | `SymbolInfo` of a name, `a.b`, a call, `new T()`, `this` or a declaration: `kind`, `name`, `full_name`, `containing_type`, `attributes` (full names; `None` for a symbol from an assembly), `ty` (a method's return type), `is_static`, `in_source` |
+| `analyzer_diagnostics()` | the analyzers' findings with id, severity, span and message, `RLN` ones included |
+
+Full names are dotted from the global namespace, with a generic type's arity as metadata
+writes it (`System.Collections.Generic.List`1`). The types the answers use are
+re-exported from `rustlyn_ide::semantic::query`, so a host needs no other crate.
+
+```rust
+let session = Session::new(root, Some(cache), Vec::new());
+session.load_compilation();
+session.reindex(&paths);
+session.compile(&[]);
+let semantic = session.semantic().ok_or(Refusal::NotCompiled)?;
+let mut file = semantic.query(path)?;
+for node in file.root().descendants() {
+    if node.kind() == SyntaxKind::InvocationExpression
+        && let Some(called) = file.symbol_of(&node)
+        && called.attributes.iter().flatten().any(|name| name == "Game.MainThreadOnlyAttribute")
+    {
+        // report
+    }
+}
+```
+
+Binding recurses as deep as the code nests: ask from a rayon worker or inside
+`rustlyn_ide::deep`. `cargo run --release -p rustlyn-ide --example morpeh -- <root>
+--cache <dir>` is a complete host of this kind.
 
 ## The C ABI
 
