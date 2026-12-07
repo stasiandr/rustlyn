@@ -39,6 +39,7 @@ pub mod document;
 pub mod edit;
 pub mod fingerprint;
 pub mod formats;
+pub mod generators;
 pub mod highlight;
 pub mod hot;
 pub mod index;

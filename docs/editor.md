@@ -97,6 +97,29 @@ the editor to open such a file read-only, no edit (rename, light bulb, Fix All) 
 it, and something declared only there cannot be renamed, as in Roslyn. Freshness is
 Unity's: new generated code appears after Unity recompiles scripts.
 
+Not every Unity leaves that output (2022.3 writes neither), and Unity deletes `Temp/`
+when it quits. For an assembly with no generated code on disk a compile runs
+**generators of its own** ([`rustlyn_ide::generators`](../crates/rustlyn-ide/src/generators.rs)):
+a `SourceGenerator` reads the parsed files of the compilation and returns source for an
+assembly, compiled with the rest under `obj/rustlyn-generated/<assembly>/<generator>/`
+(paths nothing writes; `rln_is_generated` is true for them). A session starts with
+`Generators::builtin()`, an emulation of Morpeh's generator: `[EcsComponent]` structs get
+their component interface and `GetStash`, `[IncludeStash]` types their stash fields,
+`[MonoProvider]` classes their provider members. A host replaces the list with
+`Session::set_generators`: `Folder` reads generated code a build wrote before
+(`<dir>/<assembly>/**.cs`, the layout of `Temp/GeneratedCode` and of `csc
+-generatedfilesout:` run per assembly) and stands for every generator of the assemblies
+it has; generators for the host's own project come after it.
+
+```rust
+session.set_generators(
+    Generators::none()
+        .with(Folder::new(cache.join("generated"))) // what the real generators wrote
+        .with(Morpeh::default())                     // assemblies the folder lacks
+        .with(ProjectGenerators),                    // the host's own emulation
+);
+```
+
 ## The compilation
 
 **One compilation per project**, declarations without bodies, built in the background

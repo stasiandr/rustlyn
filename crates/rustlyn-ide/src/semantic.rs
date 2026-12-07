@@ -126,6 +126,11 @@ pub struct Semantic {
     /// What every question of [`failability`] finds out about the project
     /// as a whole: where each name is used, who calls what.
     failing: failability::Shared,
+    /// The files generators wrote ([`crate::generators`]), which are trees
+    /// of the compilation without being files of the project.
+    generated: std::collections::HashSet<PathBuf>,
+    /// What those generators were, by [`crate::generators::Generators::fingerprint`].
+    generated_by: Vec<String>,
 }
 
 /// How many bound bodies are kept before the cache starts over. A body is
@@ -282,13 +287,32 @@ impl Semantic {
         references: &[(PathBuf, Arc<[u8]>)],
         previous: Option<&Self>,
     ) -> Self {
+        Self::build_with(
+            project,
+            sources,
+            references,
+            previous,
+            &crate::generators::Generation::none(),
+        )
+    }
+
+    /// The same, with what `generation`'s generators write for the sources
+    /// compiled with them (see [`crate::generators`]).
+    #[must_use]
+    pub fn build_with(
+        project: Project,
+        mut sources: Vec<(PathBuf, String)>,
+        references: &[(PathBuf, Arc<[u8]>)],
+        previous: Option<&Self>,
+        generation: &crate::generators::Generation,
+    ) -> Self {
         // Each file is parsed as the version of C# its project is written in:
         // `field` is a name to a Unity script and a keyword to C# 14.
-        let owners = {
+        let mut owners = {
             let paths: Vec<&Path> = sources.iter().map(|(path, _)| path.as_path()).collect();
             project.owners_of(&paths)
         };
-        let options: HashMap<u16, ParseOptions> = owners
+        let mut options: HashMap<u16, ParseOptions> = owners
             .iter()
             .map(|&owner| (owner, project.parse_options(owner)))
             .collect();
@@ -317,6 +341,51 @@ impl Semantic {
         .enumerate()
         .for_each(|(index, tree)| trees[index] = Some(tree));
         let mut trees: Vec<SyntaxTree> = trees.into_iter().flatten().collect();
+        // What the generators write for these files goes in after them,
+        // into the assembly each generator names.
+        let generating = rustlyn_semantics::timing::phase("generate");
+        let written = generation.run(
+            &project,
+            sources
+                .iter()
+                .zip(&trees)
+                .zip(&owners)
+                .map(
+                    |(((path, _), tree), &assembly)| crate::generators::InputFile {
+                        path,
+                        tree,
+                        assembly,
+                    },
+                )
+                .collect(),
+        );
+        let mut generated = std::collections::HashSet::new();
+        for (_, _, owner) in &written {
+            options
+                .entry(*owner)
+                .or_insert_with(|| project.parse_options(*owner));
+        }
+        let parsed: Vec<SyntaxTree> = parallel(written.len(), |index| {
+            let (path, text, owner) = &written[index];
+            reused(path, text).unwrap_or_else(|| {
+                parse_with(
+                    SourceText::new(path.to_string_lossy(), text.as_str()),
+                    &options[owner],
+                )
+            })
+        });
+        for ((path, text, owner), tree) in written.into_iter().zip(parsed) {
+            generated.insert(path.clone());
+            sources.push((path, text));
+            owners.push(owner);
+            trees.push(tree);
+        }
+        drop(generating);
+        let generated_by = if generation.generators.is_empty() {
+            Vec::new()
+        } else {
+            generation.generators.fingerprint()
+        };
         let files = trees.len();
         if !project.generated.is_empty() {
             trees.push(parse_with(
@@ -338,6 +407,7 @@ impl Semantic {
                 .map(|(path, _)| (path.clone(), Stamp::of(path)))
                 .collect();
             if previous.project != project
+                || previous.generated_by != generated_by
                 || previous.references != if has_core { references.len() } else { 0 }
                 || previous.reference_stamps != reference_stamps
                 || previous.paths.len() != files
@@ -430,7 +500,30 @@ impl Semantic {
             reaching: Mutex::new(HashMap::new()),
             member_types: std::sync::OnceLock::new(),
             failing: failability::Shared::default(),
+            generated,
+            generated_by,
         }
+    }
+
+    /// Whether `path` is a file a generator wrote for this compilation.
+    #[must_use]
+    pub fn is_generated(&self, path: &Path) -> bool {
+        self.generated.contains(path)
+    }
+
+    /// The files generators wrote for this compilation.
+    #[must_use]
+    pub fn generated_files(&self) -> Vec<&Path> {
+        let mut files: Vec<&Path> = self.generated.iter().map(PathBuf::as_path).collect();
+        files.sort();
+        files
+    }
+
+    /// The generators this compilation ran, by
+    /// [`crate::generators::Generators::fingerprint`]; empty for none.
+    #[must_use]
+    pub fn generated_by(&self) -> &[String] {
+        &self.generated_by
     }
 
     #[must_use]
@@ -448,7 +541,9 @@ impl Semantic {
     /// compiling would have done first anyway.
     #[must_use]
     pub fn unchanged(&self, project: &Project, sources: &[(PathBuf, String)]) -> bool {
-        if *project != self.project || sources.len() != self.trees.len() {
+        // `sources` are the project's files; what the generators wrote for
+        // them is the same as long as they and the generators are.
+        if *project != self.project || sources.len() + self.generated.len() != self.trees.len() {
             return false;
         }
         let same_files = sources.iter().all(|(path, text)| {
@@ -489,6 +584,10 @@ impl Semantic {
             out.u64(*tree as u64);
             out.str(&path.to_string_lossy());
         }
+        let mut generated: Vec<&PathBuf> = self.generated.iter().collect();
+        generated.sort();
+        out.seq(&generated, |out, path| out.str(&path.to_string_lossy()));
+        out.seq(&self.generated_by, |out, name| out.str(name));
         out.bytes(&self.compilation.write_snapshot());
         out.finish()
     }
@@ -514,6 +613,11 @@ impl Semantic {
             let tree = usize::try_from(input.u64()?).ok()?;
             Some((tree, PathBuf::from(input.string()?)))
         })?;
+        let generated = input
+            .seq(|input| input.string().map(PathBuf::from))?
+            .into_iter()
+            .collect();
+        let generated_by = input.seq(Reader::string)?;
         let compilation = Compilation::read_snapshot(input.bytes()?)?;
         if !input.is_done() {
             return None;
@@ -548,6 +652,8 @@ impl Semantic {
             reaching: Mutex::new(HashMap::new()),
             member_types: std::sync::OnceLock::new(),
             failing: failability::Shared::default(),
+            generated,
+            generated_by,
         })
     }
 

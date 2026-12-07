@@ -684,6 +684,16 @@ fn members() {
         "(MethodDeclaration PredefinedType (ExplicitInterfaceSpecifier IdentifierName) \
          ParameterList Block)"
     });
+    // Generators write the interface from `global::`.
+    assert_eq!(member("void global::N.IFoo.Bar() { }"), {
+        "(MethodDeclaration PredefinedType (ExplicitInterfaceSpecifier (QualifiedName \
+         (AliasQualifiedName IdentifierName IdentifierName) IdentifierName)) ParameterList Block)"
+    });
+    assert_eq!(member("int global::IFoo.this[int i] => i;"), {
+        "(IndexerDeclaration PredefinedType (ExplicitInterfaceSpecifier (AliasQualifiedName \
+         IdentifierName IdentifierName)) (BracketedParameterList (Parameter PredefinedType)) \
+         (ArrowExpressionClause IdentifierName))"
+    });
     // An interface re-abstracting another's event writes no accessors, and
     // is no field-like event for all that.
     let source = "interface I2 : I1 { abstract event Action I1.E; }";

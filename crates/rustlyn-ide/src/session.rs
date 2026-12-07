@@ -195,6 +195,8 @@ pub struct Session {
     /// The generated code compiled while hot reload runs, in place of what
     /// Unity's last compile left.
     hot_generated: RwLock<Option<PathBuf>>,
+    /// The source generators a compile runs (see `crate::generators`).
+    generators: RwLock<crate::generators::Generators>,
     /// Bumped by `cancel_code_lens`: a count begun under an older value
     /// stops at the next file it would search.
     lens_epoch: std::sync::atomic::AtomicU64,
@@ -346,6 +348,7 @@ impl Session {
             generated: RwLock::new(None),
             hot: Mutex::new(None),
             hot_generated: RwLock::new(None),
+            generators: RwLock::new(crate::generators::Generators::builtin()),
             lens_epoch: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -369,6 +372,16 @@ impl Session {
         self.lens_epoch.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Sets the source generators the next [`Self::compile`] runs, in place
+    /// of [`crate::generators::Generators::builtin`], which a session starts
+    /// with. See [`crate::generators`].
+    pub fn set_generators(&self, generators: crate::generators::Generators) {
+        *self
+            .generators
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = generators;
+    }
+
     /// Where the project's source generators write (see `generated`).
     fn generated_folders(&self) -> Arc<Vec<PathBuf>> {
         if let Some(found) = self.generated.read().ok().and_then(|held| held.clone()) {
@@ -379,6 +392,7 @@ impl Session {
 
     fn refresh_generated_folders(&self) -> Arc<Vec<PathBuf>> {
         let mut folders = crate::project::generated_folders(&self.root);
+        folders.push(crate::generators::output_folder(&self.root));
         if let Some(hot) = self.hot_generated.read().ok().and_then(|held| held.clone()) {
             folders.push(hot);
         }
@@ -892,11 +906,13 @@ impl Session {
             .collect();
 
         drop(reading);
+        let generation = self.generation(&project, &sources);
         let previous = self.semantic();
         let comparing = rustlyn_semantics::timing::phase("compare");
-        let same = previous
-            .as_ref()
-            .is_some_and(|previous| previous.unchanged(&project, &sources));
+        let same = previous.as_ref().is_some_and(|previous| {
+            previous.unchanged(&project, &sources)
+                && previous.generated_by() == generation.generators.fingerprint().as_slice()
+        });
         drop(comparing);
         if let Some(previous) = &previous
             && same
@@ -919,7 +935,13 @@ impl Session {
             milliseconds: 0,
             unchanged: false,
         };
-        let semantic = Semantic::build(project, sources, &references, previous.as_deref());
+        let semantic = Semantic::build_with(
+            project,
+            sources,
+            &references,
+            previous.as_deref(),
+            &generation,
+        );
         let references = semantic.reference_count();
         *self
             .semantic
@@ -931,6 +953,33 @@ impl Session {
             references,
             milliseconds: started.elapsed().as_millis() as u64,
             ..compiled
+        }
+    }
+
+    /// How the compile of `sources` runs the session's generators: not for
+    /// an assembly the build left generated code for, which is compiled
+    /// instead.
+    fn generation(
+        &self,
+        project: &Project,
+        sources: &[(PathBuf, String)],
+    ) -> crate::generators::Generation {
+        let generators = self
+            .generators
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let folders = crate::project::generated_folders(&self.root);
+        let written: Vec<&Path> = sources
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .filter(|path| crate::project::is_generated(&folders, path))
+            .collect();
+        let skip = project.owners_of(&written).into_iter().collect();
+        crate::generators::Generation {
+            generators,
+            output: crate::generators::output_folder(&self.root),
+            skip,
         }
     }
 
