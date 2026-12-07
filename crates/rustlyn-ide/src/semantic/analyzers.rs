@@ -25,7 +25,12 @@
 //!   them, RLN1002 Unity's main-thread API reached from a background
 //!   thread, RLN1003 a local every iteration of `Parallel.For` writes.
 //! * [`morpeh`]: RLN2001 a Morpeh `stash.Get(entity)` of a component the
-//!   entity's filter does not promise, RLN2002 one the filter excludes.
+//!   entity's filter does not promise, RLN2002 one the filter excludes;
+//!   RLN2003–RLN2009 what systems do along their paths: a request left on
+//!   an entity, `return` in a loop over a filter, an entity that may be
+//!   destroyed, an `exists` flag not tested, a `ref` into a changed stash,
+//!   `First()` on a filter that may be empty, a structural change in a
+//!   system that skips the commit.
 //! * IDE0005, a `using` directive nothing needs, from
 //!   [`usings`](super::usings).
 //!
@@ -152,6 +157,7 @@ const ANALYZERS: &[Analyzer] = &[
     unnecessary_usings,
     threads::threads,
     morpeh::stash_gets,
+    morpeh::flows,
 ];
 
 /// IDE0005: `using` directives nothing in the file needs, as

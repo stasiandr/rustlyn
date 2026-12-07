@@ -195,6 +195,11 @@ table format is not stable between builds.
   earlier `if (…) continue;`, or a `Set`/`Add` of the component earlier in the
   iteration, directly or in a method of the same type. Stashes the source generator
   adds for `[IncludeStash(typeof(T))]` are known by the name it gives them.
+  RLN2003–RLN2009 follow paths through a system's bodies: a request left on an entity,
+  `return` in a loop over a filter, an entity that may be destroyed, an `exists` flag not
+  tested, a `ref` into a changed stash, `First()` on a filter that may be empty, a
+  structural change in a system that skips the commit; [analyzer.md](analyzer.md) lists
+  what each reports and leaves alone.
   `cargo run --release -p rustlyn-ide --example morpeh -- <root> [--cache <dir>]` lists them for a
   whole project.
 * `rln_signatures`: overloads of the call being typed, the matching one and the

@@ -1,6 +1,7 @@
 //! Compiles a project and prints what the Morpeh analyzers find in it:
 //! RLN2001 a `stash.Get(entity)` of a component the entity's filter does
-//! not promise, RLN2002 one the filter excludes.
+//! not promise, RLN2002 one the filter excludes, RLN2003–RLN2009 what
+//! systems do along their paths (see `docs/analyzer.md`).
 //!
 //! ```text
 //! cargo run --release -p rustlyn-ide --example morpeh -- <root> [--cache <dir>] [--all]

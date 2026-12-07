@@ -27,9 +27,28 @@ an item says otherwise.
 | `diff` | Unified diffs as git and code review services print them, and a Myers line diff. |
 | `deep` | A pool of threads with a deep stack, for the compiler's recursion on deeply nested code. |
 
-Thread-safety analysis (`RLN1001`–`RLN1003`), the Morpeh ECS check of `Get` against
-the filter (`RLN2001`–`RLN2002`) and the per-method failability
+Thread-safety analysis (`RLN1001`–`RLN1003`), the Morpeh ECS checks
+(`RLN2001`–`RLN2009`, below) and the per-method failability
 pass are part of `rustlyn-ide`'s diagnostics; `blast` and `fail` use them.
+
+The Morpeh checks read a system's filters (`World.Filter.With<A>().Without<B>().Build()`),
+its stashes (`Stash<T>` fields, and the fields `[IncludeStash(typeof(T))]` has the source
+generator add, known by the name it gives them) and the entities a filter yields. RLN2003
+and later follow the paths through a body, statement by statement, and say nothing about
+a body with `goto` or `try … finally`, or about what a delegate, a virtual call or a
+lambda handed elsewhere runs.
+
+| Code | What it reports | What it leaves alone |
+|---|---|---|
+| `RLN2001` | `stash.Get(entity)` of a component the entity's filter does not have in `With<>`, with no `Has` or `Get(e, out var exists)` check before | an entity not from a filter; a filter assigned anything but a chain |
+| `RLN2002` | the same where the filter has the component in `Without<>`: it throws on every entity | |
+| `RLN2003` | a loop over a filter that removes a request (a `With<>` component named `…Request`, `…Requested`, `…Event`, `…Command`, `…Signal`, `…Message`, `…Create`, `…Initialize`, `…Init`) from its entity on some paths, and leaves the iteration (`continue`, `break`, `return`, the end) on another with it still on: the filter yields it again next tick | a way out before the entity is looked at (a budget per frame, a global wait); a path that takes the entity out of the filter (another `With<>` component removed, a `Without<>` one or a `…Destroy…` marker set, the entity removed); a component the loop updates in place (state, not a request); one `RemoveAll()` clears; components named otherwise, which may be state that waits for its moment |
+| `RLN2004` | `return;` inside a `foreach` over a filter: the entities after this one wait for the next tick | a `return` that ends every iteration, a value returned, one inside a lambda |
+| `RLN2005` | a stash call (`Get`, `Has`, `Set`, `Add`, `Remove`) on an entity that may have been destroyed, with no `World.IsDisposed(e)` (or `e.IsDisposed()`, `World.Has(e)`) check on the way: one read from a field of the type or of a component, captured by a callback (a lambda subscribed with `+=`, stored, or handed to `On…`, `AddListener`, `Subscribe`, `ContinueWith`), or held across an `await` or `yield return` | the entity of the current iteration, a parameter, a call's result (`CreateEntity`, `TryGet…(out e)`), a member of a parameter or of a call's result, an aspect's own `Entity`; a call the entity is handed to in a condition or one handed a liveness check (`Guard(!World.IsDisposed(e))`) counts as a check. A stash's `Has` and a comparison with `default` are no check |
+| `RLN2006` | the result of `stash.Get(e, out var exists)` used before `exists` is found true, or read straight off the call: with no component it is the stash's shared empty value | uses behind `if (exists)`, `exists &&`, `if (!exists) continue;`, or after a call handed the flag (`Assert(exists)`) |
+| `RLN2007` | a `ref` local from `stash.Get`/`Add` used after `Remove` of its entity or `World.RemoveEntity` of it, `RemoveAll()`, or `Set`/`Add` of another entity on the same stash (which may grow the storage) | `Set` of the same entity (it only writes); a change on a path that leaves; a change inside a called method |
+| `RLN2008` | `filter.First()` with no emptiness check before: it throws on an empty filter | a check by `IsEmpty()`, `IsNotEmpty()`, `Any()`, `GetLengthSlow()` against zero, a `foreach` over the filter around it, an `IsEnabled()` that says the filter is not empty (for `OnUpdate`), a method of the type mentioning the filter in a condition; a method the type calls itself (its caller may check) |
+| `RLN2009` | a system marked `[EcsSystem(skipCommit: true)]` (or any attribute with a `skipCommit: true` argument) whose `OnUpdate` makes a structural change (`Set`, `Add`, `Remove`, `RemoveAll` on a stash, `CreateEntity`, `RemoveEntity`, the old `entity.AddComponent<T>()`…), itself or through the project's methods it calls in any file | virtual, abstract and interface calls, delegates, lambdas; a type that calls `Commit()` itself |
 
 The thread diagnostics report a pair of accesses only where nothing can be shown to
 order or exclude them. Two accesses overlap when one is in code started and not waited

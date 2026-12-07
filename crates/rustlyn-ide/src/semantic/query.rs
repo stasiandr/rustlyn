@@ -213,7 +213,7 @@ impl<'a> FileQuery<'a> {
     }
 
     /// What the analyzers find in the file: the IDE ones, the thread checks
-    /// (`RLN1001`–`RLN1003`) and the Morpeh ones (`RLN2001`–`RLN2002`), at
+    /// (`RLN1001`–`RLN1003`) and the Morpeh ones (`RLN2001`–`RLN2009`), at
     /// their default severities, sorted by place. The compiler's own
     /// diagnostics are [`Semantic::diagnostics`]; `.editorconfig` severities
     /// are applied by [`crate::Session::diagnostics`].

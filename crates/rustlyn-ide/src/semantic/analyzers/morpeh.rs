@@ -1,4 +1,26 @@
-//! Morpeh ECS: reading a component the filter does not promise.
+//! Morpeh ECS: what a system does with the entities of its filters.
+//!
+//! This module reads a component the filter does not promise (RLN2001,
+//! RLN2002, below). Its submodules follow paths through a system's bodies
+//! with [`paths`], over the same model of filters, stashes and entities:
+//!
+//! * [`requests`]: RLN2003 a request left on an entity on one way out of
+//!   the iteration, RLN2004 `return` inside a loop over a filter.
+//! * [`liveness`]: RLN2005 an entity that may have been destroyed (kept in
+//!   a field, captured by a callback, held across an `await`) used with a
+//!   stash with no `World.IsDisposed` check on the way.
+//! * [`refs`]: RLN2006 the result of `Get(entity, out var exists)` used
+//!   before `exists` is tested, RLN2007 a `ref` into a stash used after a
+//!   change to the stash moved or cleared what it points at.
+//! * [`first`]: RLN2008 `filter.First()` with no emptiness check before.
+//! * [`commit`]: RLN2009 a system that skips the commit yet makes a
+//!   structural change, itself or through the methods it calls.
+//!
+//! Each says nothing where it cannot follow the code: a body with `goto`
+//! or `finally`, a call through a delegate or a virtual method, a type the
+//! compiler does not know.
+//!
+//! ## RLN2001, RLN2002
 //!
 //! A Morpeh system walks a filter and reads components of each entity by
 //! reference: `ref var health = ref _health.Get(entity);`. `Stash<T>.Get`
@@ -45,6 +67,13 @@ use rustlyn_syntax::{SyntaxKind as K, SyntaxNode};
 
 use super::super::View;
 use super::{AnalyzerDiagnostic, Facts};
+
+mod commit;
+mod first;
+mod liveness;
+mod paths;
+mod refs;
+mod requests;
 
 /// RLN2001 and RLN2002 over the file.
 pub(super) fn stash_gets(view: &mut View<'_>, _: &Facts, found: &mut Vec<AnalyzerDiagnostic>) {
@@ -830,6 +859,7 @@ impl Checker<'_, '_, '_> {
             let old = match generic.as_str() {
                 "Has" => "Has",
                 "AddComponent" | "SetComponent" => "Set",
+                "RemoveComponent" => "Remove",
                 _ => return None,
             };
             if !(names.contains(&old) && is_name(&target, entity)) {
@@ -859,9 +889,6 @@ impl Checker<'_, '_, '_> {
                 && let Some(component) = self.component_of_type(argument)
             {
                 return Some(component);
-            }
-            if name == "TagStash" {
-                return None;
             }
         }
         let field = field_name(target)?;
@@ -1015,6 +1042,162 @@ impl Checker<'_, '_, '_> {
         }
         Some(label)
     }
+}
+
+/// RLN2003–RLN2009 over the file: the rules that follow paths through a
+/// system's bodies.
+pub(super) fn flows(view: &mut View<'_>, _: &Facts, found: &mut Vec<AnalyzerDiagnostic>) {
+    let root = view.root.clone();
+    let text = root.text();
+    if !(text.contains("Morpeh") || text.contains("Stash") || text.contains("Filter")) {
+        return;
+    }
+    let mut checker = Checker {
+        view,
+        stashes: HashMap::new(),
+        fields: HashMap::new(),
+        found,
+    };
+    requests::run(&mut checker, &root);
+    liveness::run(&mut checker, &root);
+    refs::run(&mut checker, &root);
+    first::run(&mut checker, &root);
+    commit::run(&mut checker, &root);
+}
+
+impl Checker<'_, '_, '_> {
+    /// Whether `target` is a stash: of a stash type, or a field
+    /// `[IncludeStash]` adds.
+    fn is_stash(&mut self, target: &SyntaxNode) -> bool {
+        if let Type::Named { symbol, .. } = self.view.type_of(target) {
+            let name = &self.view.compilation().symbols().get(symbol).name;
+            if matches!(name.as_str(), "Stash" | "DisposableStash" | "TagStash") {
+                return true;
+            }
+        }
+        self.stash_component(target).is_some()
+    }
+
+    /// Whether the compiler says `node` is of a type named `name`.
+    fn is_of_type(&mut self, node: &SyntaxNode, name: &str) -> bool {
+        matches!(self.view.type_of(node), Type::Named { symbol, .. }
+            if self.view.compilation().symbols().get(symbol).name == name)
+    }
+
+    /// A Morpeh filter `collection` is: its name, and what it promises
+    /// when every assignment of it is a chain this can read.
+    fn any_filter(&mut self, collection: &SyntaxNode) -> Option<(String, Option<Shape>)> {
+        if let Some((name, shape)) = self.filter(collection) {
+            return Some((name, Some(shape)));
+        }
+        let name = field_name(collection)?;
+        self.is_of_type(collection, "Filter")
+            .then_some((name, None))
+    }
+
+    /// The components a call of a method of the same type does one of
+    /// `names` with to the entity it is handed: `Retire(entity)` where
+    /// `Retire` does `_request.Remove(e)`.
+    fn helper_does(&mut self, call: &SyntaxNode, entity: &str, names: &[&str]) -> Vec<Component> {
+        let Some(callee) = call.children().next() else {
+            return Vec::new();
+        };
+        let Some(name) = field_name(&callee) else {
+            return Vec::new();
+        };
+        let Some(list) = call.child_of_kind(K::ArgumentList) else {
+            return Vec::new();
+        };
+        let arguments: Vec<SyntaxNode> = list
+            .children()
+            .filter(|child| child.kind() == K::Argument)
+            .collect();
+        let Some(index) = arguments
+            .iter()
+            .position(|argument| is_plain_argument(argument, entity))
+        else {
+            return Vec::new();
+        };
+        let Some(declaration) = type_declaration(call) else {
+            return Vec::new();
+        };
+        let methods: Vec<SyntaxNode> = declaration
+            .descendants()
+            .filter(|node| {
+                node.kind() == K::MethodDeclaration
+                    && node
+                        .child_token_of_kind(K::IdentifierToken)
+                        .is_some_and(|token| token.value_text() == name)
+            })
+            .collect();
+        let [method] = methods.as_slice() else {
+            return Vec::new();
+        };
+        let Some(parameter) = method
+            .child_of_kind(K::ParameterList)
+            .and_then(|list| {
+                list.children()
+                    .filter(|child| child.kind() == K::Parameter)
+                    .nth(index)
+            })
+            .and_then(|parameter| parameter.child_token_of_kind(K::IdentifierToken))
+            .map(|token| token.value_text().to_string())
+        else {
+            return Vec::new();
+        };
+        let inner: Vec<SyntaxNode> = method
+            .descendants()
+            .filter(|node| node.kind() == K::InvocationExpression && !deferred(node, method))
+            .collect();
+        inner
+            .iter()
+            .filter_map(|inner| self.stash_call(inner, &parameter, names))
+            .collect()
+    }
+}
+
+/// Every body of the file a rule walks: methods, accessors, constructors,
+/// local functions and lambdas, each with what it runs.
+fn bodies(root: &SyntaxNode) -> Vec<(SyntaxNode, SyntaxNode)> {
+    let mut found = Vec::new();
+    for node in root.descendants() {
+        let body = match node.kind() {
+            K::MethodDeclaration
+            | K::ConstructorDeclaration
+            | K::GetAccessorDeclaration
+            | K::SetAccessorDeclaration
+            | K::InitAccessorDeclaration
+            | K::AddAccessorDeclaration
+            | K::RemoveAccessorDeclaration
+            | K::LocalFunctionStatement
+            | K::OperatorDeclaration
+            | K::ConversionOperatorDeclaration => node
+                .children()
+                .find(|child| matches!(child.kind(), K::Block | K::ArrowExpressionClause)),
+            K::ParenthesizedLambdaExpression
+            | K::SimpleLambdaExpression
+            | K::AnonymousMethodExpression => node.children().last(),
+            K::PropertyDeclaration | K::IndexerDeclaration => {
+                node.child_of_kind(K::ArrowExpressionClause)
+            }
+            _ => None,
+        };
+        if let Some(body) = body {
+            found.push((node, body));
+        }
+    }
+    found
+}
+
+/// The span to report the end of a body at: its closing brace.
+fn end_of(body: &SyntaxNode) -> rustlyn_text::TextSpan {
+    if body.kind() == K::Block
+        && let Some(brace) = body.last_token()
+        && brace.kind() == K::CloseBraceToken
+    {
+        return brace.span();
+    }
+    body.span()
 }
 
 /// What every assignment promises together; `null` (as `Dispose` clears a
@@ -1270,7 +1453,7 @@ mod tests {
     use super::super::tests::found_with;
 
     /// Enough of Morpeh for the analyzer: stashes, a filter builder, a world.
-    const MORPEH: &str = "\
+    pub(in super::super) const MORPEH: &str = "\
 namespace Scellecs.Morpeh {
   public struct Entity { }
   public interface IComponent { }
@@ -1281,10 +1464,28 @@ namespace Scellecs.Morpeh {
     public void Set(Entity entity, in T value) { }
     public bool Has(Entity entity) { return false; }
     public bool Remove(Entity entity) { return false; }
+    public void RemoveAll() { }
   }
   public sealed class Filter {
     public System.Collections.Generic.IEnumerator<Entity> GetEnumerator() { throw null; }
     public Entity First() { throw null; }
+    public Entity FirstOrDefault() { throw null; }
+    public bool IsEmpty() { return false; }
+    public bool IsNotEmpty() { return false; }
+    public int GetLengthSlow() { return 0; }
+  }
+  public static class WorldEntityExtensions {
+    public static Entity CreateEntity(this World world) { throw null; }
+    public static void RemoveEntity(this World world, Entity entity) { }
+    public static bool IsDisposed(this World world, Entity entity) { return false; }
+    public static bool Has(this World world, Entity entity) { return false; }
+  }
+  public static class EntityExtensions {
+    public static bool IsDisposed(this Entity entity) { return false; }
+  }
+  [System.AttributeUsage(System.AttributeTargets.Class)]
+  public class EcsSystemAttribute : System.Attribute {
+    public EcsSystemAttribute(bool skipCommit = false, bool alwaysEnabled = false) { }
   }
   public struct FilterBuilder {
     public FilterBuilder With<T>() where T : struct, IComponent { return this; }
@@ -1303,18 +1504,20 @@ namespace Game {
   public struct Armor : IComponent { public int Value; }
   public struct Dead : IComponent { }
   public struct Box<T> : IComponent { public T Value; }
+  public struct Request : IComponent { public int Value; }
+  public struct Link : IComponent { public Entity Owner; }
 }
 ";
 
     /// The RLN2001/RLN2002 calls in a system whose class body is `body`.
-    fn system(id: &str, attributes: &str, body: &str) -> Vec<String> {
+    pub(in super::super) fn system(id: &str, attributes: &str, body: &str) -> Vec<String> {
         let text = format!(
             "{MORPEH}namespace Game {{\n using Scellecs.Morpeh;\n {attributes}\n public partial class S {{\n  public World World;\n  private Stash<Health> _health;\n  private Stash<Armor> _armor;\n{body}\n }}\n}}\n"
         );
         found_with(&text, id)
     }
 
-    const FILTER: &str = "  private Filter _filter;\n  void OnAwake() { _filter = World.Filter.With<Health>().Build(); }\n";
+    pub(in super::super) const FILTER: &str = "  private Filter _filter;\n  void OnAwake() { _filter = World.Filter.With<Health>().Build(); }\n";
 
     #[test]
     fn a_component_the_filter_has_is_safe_to_get() {
