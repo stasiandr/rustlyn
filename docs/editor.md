@@ -221,8 +221,13 @@ table format is not stable between builds.
   RLN2003–RLN2009 follow paths through a system's bodies: a request left on an entity,
   `return` in a loop over a filter, an entity that may be destroyed, an `exists` flag not
   tested, a `ref` into a changed stash, `First()` on a filter that may be empty, a
-  structural change in a system that skips the commit; [analyzer.md](analyzer.md) lists
-  what each reports and leaves alone.
+  structural change in a system that skips the commit. RLN2010–RLN2027 point at what a
+  system could leave to Morpeh or does twice: a check that belongs in the filter, a copy
+  of a component, an `Add` that may throw, a `Set` of a partial or default value, a
+  removal a later loop does not see yet, an `IntHashMap` walked by index, a system that
+  may skip the commit, and in plain C# and Unity code a square root only compared and a
+  `Contains` before a `Remove`; [analyzer.md](analyzer.md) lists what each reports and
+  leaves alone.
   `cargo run --release -p rustlyn-ide --example morpeh -- <root> [--cache <dir>]` lists them for a
   whole project.
 * `rln_signatures`: overloads of the call being typed, the matching one and the

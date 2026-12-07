@@ -30,7 +30,16 @@
 //!   an entity, `return` in a loop over a filter, an entity that may be
 //!   destroyed, an `exists` flag not tested, a `ref` into a changed stash,
 //!   `First()` on a filter that may be empty, a structural change in a
-//!   system that skips the commit.
+//!   system that skips the commit; RLN2010–RLN2026 what a system could
+//!   leave to Morpeh or does twice: a check that belongs in a filter, a
+//!   copy of a component, `Add` that may throw, `Set` of a partial or
+//!   default value, a removal a later loop does not see, a stash named
+//!   otherwise than the generator would, an `IntHashMap` walked by index,
+//!   a system that may skip the commit.
+//! * [`unity`]: RLN2023 a vector's magnitude or distance, a square root,
+//!   only compared.
+//! * [`collections`]: RLN2027 `Contains`, `ContainsKey` or `Has` checked
+//!   before the `Add` or `Remove` that checks itself.
 //! * IDE0005, a `using` directive nothing needs, from
 //!   [`usings`](super::usings).
 //!
@@ -50,11 +59,13 @@ use rustlyn_text::TextSpan;
 use super::references::declares;
 use super::{Resolved, Semantic, View};
 
+mod collections;
 mod flow;
 mod members;
 mod morpeh;
 mod style;
 mod threads;
+mod unity;
 
 /// Something an IDE analyzer found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +169,8 @@ const ANALYZERS: &[Analyzer] = &[
     threads::threads,
     morpeh::stash_gets,
     morpeh::flows,
+    unity::square_roots,
+    collections::checked_twice,
 ];
 
 /// IDE0005: `using` directives nothing in the file needs, as

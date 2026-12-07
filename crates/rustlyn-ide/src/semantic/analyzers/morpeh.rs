@@ -14,7 +14,26 @@
 //!   change to the stash moved or cleared what it points at.
 //! * [`first`]: RLN2008 `filter.First()` with no emptiness check before.
 //! * [`commit`]: RLN2009 a system that skips the commit yet makes a
-//!   structural change, itself or through the methods it calls.
+//!   structural change, itself or through the methods it calls; RLN2026
+//!   a system that makes none and may skip it.
+//! * [`loops`]: RLN2010 a presence check at the top of a loop over a
+//!   filter that belongs in the filter, RLN2020 a filter only asked
+//!   whether it is empty, RLN2021 a loop over a one-component filter that
+//!   could walk the stash, RLN2022 a loop that only removes the filter's
+//!   one component.
+//! * [`values`]: what is done with a component's value: RLN2012 a copy
+//!   taken where a `ref` does, RLN2013 a copy changed in an `async` method
+//!   and not set back, RLN2014 `Add` on an entity that may have the
+//!   component, RLN2015 `Get` right after `Set`, RLN2016 `Set` of a value
+//!   that leaves fields out, RLN2017 `Set` of a value built from the one
+//!   there, RLN2018 `Set` of a default value.
+//! * [`stale`]: RLN2011 a component removed and then read with `Get` in a
+//!   later loop over a filter that still yields the entity before the
+//!   commit.
+//! * [`names`]: RLN2019 a stash field named other than the generator
+//!   names it.
+//! * [`maps`]: RLN2024 an `IntHashMap` walked by index, RLN2025 a negative
+//!   constant key.
 //!
 //! Each says nothing where it cannot follow the code: a body with `goto`
 //! or `finally`, a call through a delegate or a virtual method, a type the
@@ -71,9 +90,14 @@ use super::{AnalyzerDiagnostic, Facts};
 mod commit;
 mod first;
 mod liveness;
+mod loops;
+mod maps;
+mod names;
 mod paths;
 mod refs;
 mod requests;
+mod stale;
+mod values;
 
 /// RLN2001 and RLN2002 over the file.
 pub(super) fn stash_gets(view: &mut View<'_>, _: &Facts, found: &mut Vec<AnalyzerDiagnostic>) {
@@ -1044,8 +1068,8 @@ impl Checker<'_, '_, '_> {
     }
 }
 
-/// RLN2003–RLN2009 over the file: the rules that follow paths through a
-/// system's bodies.
+/// RLN2003–RLN2026 over the file: the rules that follow paths through a
+/// system's bodies, and those that read its loops and values.
 pub(super) fn flows(view: &mut View<'_>, _: &Facts, found: &mut Vec<AnalyzerDiagnostic>) {
     let root = view.root.clone();
     let text = root.text();
@@ -1063,6 +1087,11 @@ pub(super) fn flows(view: &mut View<'_>, _: &Facts, found: &mut Vec<AnalyzerDiag
     refs::run(&mut checker, &root);
     first::run(&mut checker, &root);
     commit::run(&mut checker, &root);
+    loops::run(&mut checker, &root);
+    values::run(&mut checker, &root);
+    stale::run(&mut checker, &root);
+    names::run(&mut checker, &root);
+    maps::run(&mut checker, &root);
 }
 
 impl Checker<'_, '_, '_> {
@@ -1093,6 +1122,17 @@ impl Checker<'_, '_, '_> {
         let name = field_name(collection)?;
         self.is_of_type(collection, "Filter")
             .then_some((name, None))
+    }
+
+    /// `stash.Name(…)` for one of `names`, whatever entity it is given: the
+    /// stash and its component.
+    fn stash_op(&mut self, call: &SyntaxNode, names: &[&str]) -> Option<(SyntaxNode, Component)> {
+        let (target, name, _) = member_call(call)?;
+        if name.kind() != K::IdentifierName || !names.contains(&name.text().as_str()) {
+            return None;
+        }
+        let component = self.stash_component(&target)?;
+        Some((target, component))
     }
 
     /// The components a call of a method of the same type does one of
@@ -1153,6 +1193,30 @@ impl Checker<'_, '_, '_> {
             .iter()
             .filter_map(|inner| self.stash_call(inner, &parameter, names))
             .collect()
+    }
+}
+
+/// `foreach (var entity in collection) body`: the entity's name, what is
+/// walked and the body.
+fn iteration(statement: &SyntaxNode) -> Option<(String, SyntaxNode, SyntaxNode)> {
+    if statement.kind() != K::ForEachStatement {
+        return None;
+    }
+    let entity = statement
+        .child_token_of_kind(K::IdentifierToken)?
+        .value_text()
+        .to_string();
+    let collection = node_after_in(statement)?;
+    let body = statement.children().last()?;
+    (body != collection).then_some((entity, collection, body))
+}
+
+/// The statements of a body: those of a block, or the one statement.
+fn statements(body: &SyntaxNode) -> Vec<SyntaxNode> {
+    if body.kind() == K::Block {
+        body.children().collect()
+    } else {
+        vec![body.clone()]
     }
 }
 
@@ -1449,7 +1513,7 @@ fn jumps(statement: &SyntaxNode) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::found_with;
 
     /// Enough of Morpeh for the analyzer: stashes, a filter builder, a world.
@@ -1461,10 +1525,53 @@ namespace Scellecs.Morpeh {
     public ref T Get(Entity entity) { throw null; }
     public ref T Get(Entity entity, out bool exist) { throw null; }
     public ref T Add(Entity entity) { throw null; }
+    public ref T Add(Entity entity, out bool exist) { throw null; }
+    public void Add(Entity entity, in T value) { }
+    public void Set(Entity entity) { }
     public void Set(Entity entity, in T value) { }
     public bool Has(Entity entity) { return false; }
     public bool Remove(Entity entity) { return false; }
     public void RemoveAll() { }
+    public bool IsEmpty() { return false; }
+    public bool IsNotEmpty() { return false; }
+    public Enumerator GetEnumerator() { throw null; }
+    public struct Enumerator {
+      public bool MoveNext() { return false; }
+      public ref T Current { get { throw null; } }
+    }
+  }
+  public sealed class TagStash {
+    public void Add(Entity entity) { }
+    public void Set(Entity entity) { }
+    public bool Has(Entity entity) { return false; }
+    public bool Remove(Entity entity) { return false; }
+    public void RemoveAll() { }
+    public bool IsEmpty() { return false; }
+    public bool IsNotEmpty() { return false; }
+  }
+  public struct IntHashMapSlot { public int key; public int next; }
+  public sealed class IntHashMap<T> {
+    public int length;
+    public int capacity;
+    public int lastIndex;
+    public T[] data;
+    public IntHashMapSlot[] slots;
+    public Enumerator GetEnumerator() { throw null; }
+    public struct Enumerator {
+      public bool MoveNext() { return false; }
+      public int Current { get { return 0; } }
+    }
+  }
+  public static class IntHashMapExtensions {
+    public static bool Add<T>(this IntHashMap<T> map, in int key, in T value, out int slotIndex) { throw null; }
+    public static bool Set<T>(this IntHashMap<T> map, in int key, in T value, out int slotIndex) { throw null; }
+    public static bool Remove<T>(this IntHashMap<T> map, in int key, out T lastValue) { throw null; }
+    public static bool Has<T>(this IntHashMap<T> map, in int key) { return false; }
+    public static bool TryGetValue<T>(this IntHashMap<T> map, in int key, out T value) { throw null; }
+    public static T GetValueByKey<T>(this IntHashMap<T> map, in int key) { throw null; }
+    public static T GetValueByIndex<T>(this IntHashMap<T> map, in int index) { throw null; }
+    public static ref T GetValueRefByIndex<T>(this IntHashMap<T> map, in int index) { throw null; }
+    public static int GetKeyByIndex<T>(this IntHashMap<T> map, in int index) { return 0; }
   }
   public sealed class Filter {
     public System.Collections.Generic.IEnumerator<Entity> GetEnumerator() { throw null; }
@@ -1492,7 +1599,7 @@ namespace Scellecs.Morpeh {
     public FilterBuilder Without<T>() where T : struct, IComponent { return this; }
     public Filter Build() { return null; }
   }
-  public sealed class World { public FilterBuilder Filter => default; }
+  public sealed class World { public FilterBuilder Filter => default; public void Commit() { } }
   [System.AttributeUsage(System.AttributeTargets.Class, AllowMultiple = true)]
   public class IncludeStashAttribute : System.Attribute {
     public IncludeStashAttribute(System.Type type, string fieldName = \"\") { }

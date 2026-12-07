@@ -12,6 +12,19 @@
 //! `entity.AddComponent<T>()`/`SetComponent`/`RemoveComponent`. A virtual,
 //! abstract or interface call, a delegate and a lambda are not followed. A
 //! type that calls `Commit()` itself is not judged.
+//!
+//! RLN2026 is the converse, hidden for a host to show where it wants (a
+//! new system): a type marked `[EcsSystem]` that does not skip the commit
+//! and whose `OnUpdate` reaches no structural change at all, followed the
+//! same way. Here what cannot be followed counts as a change: a virtual,
+//! abstract or interface call, a delegate, a lambda or local function in a
+//! body, a method of the project with no body, or a call deeper than the
+//! search goes. What is known to change nothing: a stash's `Get`, `Has`,
+//! `IsEmpty`, `IsNotEmpty`; a filter's `First`, `FirstOrDefault`,
+//! `IsEmpty`, `IsNotEmpty`, `GetLengthSlow`; building a filter; the
+//! world's `IsDisposed` and `Has`; and a non-virtual method of a compiled
+//! library that is not Morpeh's. Constructors and property accessors are
+//! not looked into.
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,7 +39,8 @@ use super::{AnalyzerDiagnostic, Checker, deferred, generic_identifier, member_ca
 const DEPTH: usize = 8;
 
 pub(super) fn run(checker: &mut Checker<'_, '_, '_>, root: &SyntaxNode) {
-    if !root.text().contains("ommit") {
+    let text = root.text();
+    if !text.contains("ommit") && !text.contains("EcsSystem") {
         return;
     }
     for class in root
@@ -34,6 +48,7 @@ pub(super) fn run(checker: &mut Checker<'_, '_, '_>, root: &SyntaxNode) {
         .filter(|node| matches!(node.kind(), K::ClassDeclaration | K::StructDeclaration))
     {
         let Some(argument) = skips_commit(&class) else {
+            may_skip(checker, &class);
             continue;
         };
         if class
@@ -96,6 +111,145 @@ pub(super) fn run(checker: &mut Checker<'_, '_, '_>, root: &SyntaxNode) {
             ),
         ));
     }
+}
+
+/// RLN2026: a system that commits after it runs and changes nothing a
+/// commit is for.
+fn may_skip(checker: &mut Checker<'_, '_, '_>, class: &SyntaxNode) {
+    let Some(attribute) = system_attribute(class) else {
+        return;
+    };
+    if class
+        .descendants()
+        .any(|node| member_call(&node).is_some_and(|(_, name, _)| name.text() == "Commit"))
+    {
+        return;
+    }
+    let updates: Vec<SyntaxNode> = class
+        .children()
+        .filter(|node| {
+            node.kind() == K::MethodDeclaration
+                && node
+                    .child_token_of_kind(K::IdentifierToken)
+                    .is_some_and(|token| token.value_text() == "OnUpdate")
+        })
+        .filter_map(|method| {
+            method
+                .children()
+                .find(|child| matches!(child.kind(), K::Block | K::ArrowExpressionClause))
+        })
+        .collect();
+    if updates.is_empty() {
+        return;
+    }
+    let semantic = checker.view.semantic;
+    let mut search = Search {
+        semantic,
+        current: checker.view.tree,
+        views: HashMap::new(),
+        visited: HashSet::new(),
+    };
+    for body in &updates {
+        if !search.quiet(checker, checker.view.tree, body, 0) {
+            return;
+        }
+    }
+    checker.found.push(AnalyzerDiagnostic::new(
+        "RLN2026",
+        Severity::Hidden,
+        attribute.span(),
+        "the system makes no structural change: it may skip the commit after it runs (skipCommit: true)",
+    ));
+}
+
+/// `[EcsSystem]` on the type, with no `skipCommit: true`.
+fn system_attribute(class: &SyntaxNode) -> Option<SyntaxNode> {
+    class
+        .children()
+        .filter(|child| child.kind() == K::AttributeList)
+        .flat_map(|list| list.children().collect::<Vec<_>>())
+        .filter(|attribute| attribute.kind() == K::Attribute)
+        .find(|attribute| {
+            attribute.children().next().is_some_and(|name| {
+                let name = name.text();
+                let short = name.rsplit('.').next().unwrap_or(&name).to_string();
+                matches!(short.as_str(), "EcsSystem" | "EcsSystemAttribute")
+            })
+        })
+}
+
+/// Whether a call is known to change nothing structural.
+fn harmless(checker: &mut Checker<'_, '_, '_>, call: &SyntaxNode) -> bool {
+    if let Some((target, name, _)) = member_call(call) {
+        let method = name
+            .first_token()
+            .map(|token| token.value_text().to_string())
+            .unwrap_or_default();
+        if checker.is_stash(&target) {
+            return matches!(method.as_str(), "Get" | "Has" | "IsEmpty" | "IsNotEmpty");
+        }
+        if checker.is_of_type(&target, "Filter") {
+            return matches!(
+                method.as_str(),
+                "First" | "FirstOrDefault" | "IsEmpty" | "IsNotEmpty" | "GetLengthSlow"
+            );
+        }
+        if checker.is_of_type(&target, "FilterBuilder") {
+            return matches!(method.as_str(), "With" | "Without" | "Build");
+        }
+        if checker.is_of_type(&target, "World") {
+            return matches!(method.as_str(), "IsDisposed" | "Has");
+        }
+    }
+    compiled_elsewhere(checker.view, call)
+}
+
+/// Whether a call goes to a non-virtual method of a compiled library other
+/// than Morpeh.
+fn compiled_elsewhere(view: &mut View<'_>, call: &SyntaxNode) -> bool {
+    let Some(callee) = call.children().next() else {
+        return false;
+    };
+    let name = match callee.kind() {
+        K::SimpleMemberAccessExpression | K::MemberBindingExpression => callee.children().last(),
+        K::IdentifierName | K::GenericName => Some(callee),
+        _ => None,
+    };
+    let Some(token) = name.and_then(|name| name.first_token()) else {
+        return false;
+    };
+    let Some(Resolved::Symbol(symbol)) = view.resolve(&token) else {
+        return false;
+    };
+    let semantic = view.semantic;
+    let symbols = semantic.compilation.symbols();
+    let found = symbols.get(symbol);
+    if found.kind != SymbolKind::Method
+        || found
+            .locations
+            .iter()
+            .any(|location| semantic.paths.contains_key(&location.tree))
+        || found.modifiers.contains(Modifiers::ABSTRACT)
+        || found.modifiers.contains(Modifiers::VIRTUAL)
+        || found.modifiers.contains(Modifiers::OVERRIDE)
+    {
+        return false;
+    }
+    let mut container = found.container;
+    while let Some(at) = container {
+        let symbol = symbols.get(at);
+        if matches!(
+            symbol.type_kind(),
+            Some(TypeKind::Interface | TypeKind::Delegate)
+        ) {
+            return false;
+        }
+        if symbol.kind == SymbolKind::Namespace && symbol.name == "Scellecs" {
+            return false;
+        }
+        container = symbol.container;
+    }
+    true
 }
 
 /// The `skipCommit: true` argument of a system attribute on the type.
@@ -210,6 +364,84 @@ impl<'s> Search<'s> {
             self.scan(checker, into, &inner, depth + 1, chain, changes);
             chain.pop();
         }
+    }
+
+    /// Whether `body`, and every call it makes, surely changes nothing
+    /// structural.
+    fn quiet(
+        &mut self,
+        checker: &mut Checker<'_, 's, '_>,
+        tree: usize,
+        body: &SyntaxNode,
+        depth: usize,
+    ) -> bool {
+        if depth > DEPTH {
+            return false;
+        }
+        if !self.visited.insert((tree, body.span().start())) {
+            return true;
+        }
+        if body
+            .descendants()
+            .any(|node| super::paths::is_deferred(node.kind()))
+        {
+            return false;
+        }
+        let calls: Vec<SyntaxNode> = body
+            .descendants()
+            .filter(|node| node.kind() == K::InvocationExpression)
+            .collect();
+        for call in calls {
+            let (change, known, callee) = if tree == self.current {
+                (
+                    structural(checker, &call),
+                    harmless(checker, &call),
+                    callee(checker.view, &call),
+                )
+            } else {
+                let Some(mut view) = self.take_view(tree) else {
+                    return false;
+                };
+                let mut ignored = Vec::new();
+                let mut other = Checker {
+                    view: &mut view,
+                    stashes: HashMap::new(),
+                    fields: HashMap::new(),
+                    found: &mut ignored,
+                };
+                let change = structural(&mut other, &call);
+                let known = harmless(&mut other, &call);
+                let callee = callee(other.view, &call);
+                self.views.insert(tree, view);
+                (change, known, callee)
+            };
+            if change.is_some() {
+                return false;
+            }
+            if known {
+                continue;
+            }
+            let Some((_, into, at)) = callee else {
+                return false;
+            };
+            let root = if into == self.current {
+                checker.view.root.clone()
+            } else {
+                let Some(view) = self.take_view(into) else {
+                    return false;
+                };
+                let root = view.root.clone();
+                self.views.insert(into, view);
+                root
+            };
+            let Some(inner) = body_at(&root, at) else {
+                return false;
+            };
+            if !self.quiet(checker, into, &inner, depth + 1) {
+                return false;
+            }
+        }
+        true
     }
 
     fn take_view(&mut self, tree: usize) -> Option<View<'s>> {
@@ -355,6 +587,36 @@ mod tests {
         let body = format!("{FILTER}  void OnUpdate() {{ World.CreateEntity(); }}");
         assert!(system("RLN2009", "[EcsSystem]", &body).is_empty());
         assert!(system("RLN2009", "[EcsSystem(skipCommit: false)]", &body).is_empty());
+    }
+
+    #[test]
+    fn a_system_that_changes_nothing_may_skip_the_commit() {
+        let body = format!(
+            "{FILTER}  void OnUpdate() {{ foreach (var e in _filter) {{ if (_armor.Has(e)) Heal(e); }} }}\n  private void Heal(Entity e) {{ _health.Get(e).Value++; }}"
+        );
+        assert_eq!(system("RLN2026", "[EcsSystem]", &body), ["EcsSystem"]);
+    }
+
+    #[test]
+    fn a_system_that_changes_or_may_change_structure() {
+        let bodies = [
+            format!(
+                "{FILTER}  void OnUpdate() {{ foreach (var e in _filter) {{ Kill(e); }} }}\n  private void Kill(Entity e) {{ _armor.Remove(e); }}"
+            ),
+            format!("{FILTER}  void OnUpdate() {{ Hook(); }}\n  protected virtual void Hook() {{ }}"),
+            format!(
+                "{FILTER}  public delegate void Hook();\n  public Hook Done;\n  void OnUpdate() {{ Done(); }}"
+            ),
+            format!(
+                "{FILTER}  void OnUpdate() {{ System.Action a = () => {{ }}; }}"
+            ),
+        ];
+        for body in &bodies {
+            assert!(system("RLN2026", "[EcsSystem]", body).is_empty(), "{body}");
+        }
+        let body = format!("{FILTER}  void OnUpdate() {{ _health.Get(default); }}");
+        assert!(system("RLN2026", "[EcsSystem(skipCommit: true)]", &body).is_empty());
+        assert!(system("RLN2026", "", &body).is_empty());
     }
 
     #[test]
