@@ -257,9 +257,32 @@ fn copies(checker: &mut Checker<'_, '_, '_>, copy: &Copy) {
     if is_iterator(&copy.owner) || uses.iter().any(|it| touch(it) != Touch::Read) {
         return;
     }
+    // A copy taken before a structural change of the stash, or the end of
+    // an entity, is what keeps the value: a ref would not.
+    let from = copy.statement.span().end();
+    let later: Vec<SyntaxNode> = copy
+        .owner
+        .descendants()
+        .filter(|node| node.kind() == K::InvocationExpression && node.span().start() >= from)
+        .collect();
+    for call in &later {
+        if let Some((_, component)) =
+            checker.stash_op(call, &["Remove", "RemoveAll", "Set", "Add", "Migrate"])
+            && component.same(&copy.component)
+        {
+            return;
+        }
+        if member_call(call).is_some_and(|(_, name, _)| {
+            matches!(
+                name.text().as_str(),
+                "RemoveEntity" | "Dispose" | "Destroy" | "DestroyEntity"
+            )
+        }) {
+            return;
+        }
+    }
     // Between the copy and its last use, nothing may change the component.
     let last = uses.iter().map(|it| it.span().end()).max().unwrap_or(0);
-    let from = copy.statement.span().end();
     let calls: Vec<SyntaxNode> = copy
         .owner
         .descendants()
@@ -934,6 +957,10 @@ mod tests {
             "  void OnUpdate() { foreach (var e in _filter) { ref var h = ref _health.Get(e); if (h.Value > 0) { } } }",
             // An async method.
             "  async System.Threading.Tasks.Task Later(Entity e) { var h = _health.Get(e); if (h.Value > 0) { } }",
+            // Kept across a structural change of its stash.
+            "  void OnUpdate() { foreach (var e in _filter) { var h = _health.Get(e); _health.Remove(e); Use(h); } }\n  static void Use(Health h) { }",
+            "  void OnUpdate() { foreach (var e in _filter) { var h = _health.Get(e); var v = h.Value; _health.Remove(e); } }",
+            "  void OnUpdate() { foreach (var e in _filter) { var h = _health.Get(e); World.RemoveEntity(e); if (h.Value > 0) { } } }",
             // A conversion.
             "  void OnUpdate() { foreach (var e in _filter) { IComponent h = _health.Get(e); if (h != null) { } } }",
         ];

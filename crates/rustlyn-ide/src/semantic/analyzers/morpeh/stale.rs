@@ -125,18 +125,56 @@ impl Stale<'_, '_, '_, '_> {
     }
 
     /// Records the removal `call` makes inside `within`, under `key` when
-    /// it is not in a loop over a filter there.
-    fn record(&mut self, call: &SyntaxNode, within: &SyntaxNode, key: &str, facts: &mut Facts) {
+    /// it is not in a loop over a filter there. `site` is the call of the
+    /// method `within` is the body of, when it is not the walked body: a
+    /// removal there of the entity a loop around the call hands it belongs
+    /// to that loop.
+    fn record(
+        &mut self,
+        call: &SyntaxNode,
+        within: &SyntaxNode,
+        key: &str,
+        site: Option<&SyntaxNode>,
+        facts: &mut Facts,
+    ) {
         let Some((component, entity)) = self.removal(call) else {
             return;
         };
         let place = entity.and_then(|entity| self.loop_of(call, within, &entity));
         let (key, shape) = match place {
             Some((statement, _, shape)) => (format!("{key}{}", statement.span().start()), shape),
-            None => (format!("{key}-"), None),
+            None => match site.and_then(|site| self.handing_loop(site)) {
+                Some((statement, shape)) => (statement.span().start().to_string(), shape),
+                None => (format!("{key}-"), None),
+            },
         };
         self.loops.insert(key.clone(), shape);
         facts.insert(removed(&component, &key));
+    }
+
+    /// The loop over a filter around a call, in the walked body, whose
+    /// entity the call is handed.
+    fn handing_loop(&mut self, site: &SyntaxNode) -> Option<(SyntaxNode, Option<Shape>)> {
+        let arguments: Vec<SyntaxNode> = site
+            .child_of_kind(K::ArgumentList)?
+            .children()
+            .filter(|child| child.kind() == K::Argument)
+            .collect();
+        let body = self.body.clone();
+        for ancestor in site.ancestors() {
+            if ancestor == body || is_deferred(ancestor.kind()) {
+                return None;
+            }
+            if let Some((entity, collection, _)) = iteration(&ancestor)
+                && arguments
+                    .iter()
+                    .any(|argument| is_plain_argument(argument, &entity))
+            {
+                let (_, shape) = self.checker.any_filter(&collection)?;
+                return Some((ancestor.clone(), shape));
+            }
+        }
+        None
     }
 
     /// A plain `Get` inside a loop over a filter `With<>` its component,
@@ -172,7 +210,7 @@ impl Stale<'_, '_, '_, '_> {
                 !enclosing.contains(key)
                     && self
                         .loops
-                        .get(key)
+                        .get(key.trim_end_matches('^'))
                         .and_then(Option::as_ref)
                         .is_none_or(|removing| !disjoint(removing, &shape))
             })
@@ -245,7 +283,7 @@ impl Rule for Stale<'_, '_, '_, '_> {
         }
         let body = self.body.clone();
         if self.removal(node).is_some() {
-            self.record(node, &body, "", facts);
+            self.record(node, &body, "", None, facts);
             return;
         }
         if facts.iter().any(|fact| fact.starts_with("rm:")) {
@@ -286,11 +324,34 @@ impl Rule for Stale<'_, '_, '_, '_> {
         }
         let key = format!("c{}:", node.span().start());
         for call in &calls {
-            self.record(call, &inner, &key, facts);
+            self.record(call, &inner, &key, Some(node), facts);
         }
     }
 
     fn assume(&mut self, _: &SyntaxNode, _: bool, _: &mut Facts) {}
+
+    /// Coming round an outer loop, a removal made in a loop inside it is
+    /// one of an earlier pass: no longer that inner loop's own, which only
+    /// its own back edge brings to its other entities.
+    fn enter_loop(&mut self, statement: &SyntaxNode, facts: &mut Facts) {
+        let span = statement.span();
+        let moved: Vec<String> = facts
+            .iter()
+            .filter(|fact| {
+                fact.split_once('@').is_some_and(|(_, key)| {
+                    let at = key.strip_prefix('c').unwrap_or(key);
+                    let at = at.split([':', '^']).next().unwrap_or("");
+                    at.parse::<u32>()
+                        .is_ok_and(|at| at > span.start() && at < span.end())
+                })
+            })
+            .cloned()
+            .collect();
+        for fact in moved {
+            facts.remove(&fact);
+            facts.insert(format!("{fact}^"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +382,25 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_seen_again_through_an_outer_loop() {
+        // A nested loop: the outer pass comes round to entities the inner
+        // loop removed the component from.
+        assert_eq!(
+            stale(
+                "  void OnUpdate() { foreach (var o in _hurt) { foreach (var p in _alive) { _health.Get(p).Value++; _health.Remove(p); } } }"
+            ),
+            ["_health.Get(p)"]
+        );
+        // A method that walks a filter, run by an outer loop.
+        assert_eq!(
+            stale(
+                "  void OnUpdate() { foreach (var o in _hurt) { Create(); } }\n  void Create() { foreach (var e in _alive) { _health.Get(e).Value++; _health.Remove(e); } }"
+            ),
+            ["_health.Get(e)"]
+        );
+    }
+
+    #[test]
     fn a_commit_a_check_or_another_entity_set() {
         let bodies = [
             "  void OnUpdate() { foreach (var e in _hurt) { _health.Remove(e); } World.Commit(); foreach (var e in _alive) { _health.Get(e).Value++; } }",
@@ -334,6 +414,10 @@ mod tests {
         for body in bodies {
             assert!(stale(body).is_empty(), "{body}");
         }
+        // A removal through a helper on this loop's entity, then `continue`:
+        // the next iteration has another entity.
+        let body = "  void OnUpdate(bool b) { foreach (var e in _alive) { if (b) { Drop(e); continue; } _health.Get(e).Value++; } }\n  void Drop(Entity t) { _health.Remove(t); }";
+        assert!(stale(body).is_empty(), "{body}");
         // Filters that share no entity.
         let body = "  private Filter _dead; private Filter _living;\n  void OnAwake() { _dead = World.Filter.With<Health>().With<Dead>().Build(); _living = World.Filter.With<Health>().Without<Dead>().Build(); }\n  void OnUpdate() { foreach (var e in _dead) { _health.Remove(e); } foreach (var e in _living) { _health.Get(e).Value++; } }";
         assert!(system("RLN2011", "", body).is_empty());
