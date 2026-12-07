@@ -776,6 +776,20 @@ impl Parser {
         let mut qualifier: Option<GreenElement> = None;
         let mut dot: Option<GreenElement> = None;
 
+        // `void global::N.IFoo.Bar()`: generators write the interface fully
+        // qualified. A member's own name is never alias-qualified, so what
+        // starts with `alias::` is the interface.
+        if self.at(SyntaxKind::IdentifierToken) && self.nth_kind(1) == SyntaxKind::ColonColonToken {
+            let alias = node(SyntaxKind::IdentifierName, vec![self.eat_token()]);
+            let colons = self.eat_token();
+            let right = self.parse_simple_name(false);
+            qualifier = Some(node(
+                SyntaxKind::AliasQualifiedName,
+                vec![alias, colons, right],
+            ));
+            dot = Some(self.expect(SyntaxKind::DotToken));
+        }
+
         while self.at(SyntaxKind::IdentifierToken) {
             let followed_by_dot = self.speculate(|p| {
                 p.parse_simple_name(false);
