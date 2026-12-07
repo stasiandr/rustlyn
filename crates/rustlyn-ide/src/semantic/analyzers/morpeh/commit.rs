@@ -162,7 +162,8 @@ fn may_skip(checker: &mut Checker<'_, '_, '_>, class: &SyntaxNode) {
     ));
 }
 
-/// `[EcsSystem]` on the type, with no `skipCommit: true`.
+/// A system attribute on the type (`[EcsSystem]`, or another code
+/// generator's attribute named `…System`), with no `skipCommit: true`.
 fn system_attribute(class: &SyntaxNode) -> Option<SyntaxNode> {
     class
         .children()
@@ -173,7 +174,8 @@ fn system_attribute(class: &SyntaxNode) -> Option<SyntaxNode> {
             attribute.children().next().is_some_and(|name| {
                 let name = name.text();
                 let short = name.rsplit('.').next().unwrap_or(&name).to_string();
-                matches!(short.as_str(), "EcsSystem" | "EcsSystemAttribute")
+                let short = short.strip_suffix("Attribute").unwrap_or(&short);
+                short.ends_with("System")
             })
         })
 }
@@ -595,6 +597,15 @@ mod tests {
             "{FILTER}  void OnUpdate() {{ foreach (var e in _filter) {{ if (_armor.Has(e)) Heal(e); }} }}\n  private void Heal(Entity e) {{ _health.Get(e).Value++; }}"
         );
         assert_eq!(system("RLN2026", "[EcsSystem]", &body), ["EcsSystem"]);
+        // Another generator's system attribute.
+        assert_eq!(
+            system(
+                "RLN2026",
+                "public class FrameSystemAttribute : System.Attribute { }\n [FrameSystem]",
+                &body
+            ),
+            ["FrameSystem"]
+        );
     }
 
     #[test]
