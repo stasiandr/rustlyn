@@ -248,11 +248,7 @@ fn walk_the_stash(
                     _ => stash = Some(field),
                 }
             }
-            K::InvocationExpression => {
-                if !leaves_stashes_alone(checker, &node) {
-                    return;
-                }
-            }
+            K::InvocationExpression if !leaves_stashes_alone(checker, &node) => return,
             _ => {}
         }
     }
