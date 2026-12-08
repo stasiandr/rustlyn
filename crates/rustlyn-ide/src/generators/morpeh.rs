@@ -860,7 +860,7 @@ mod tests {
                 .expect("a typeof");
             super::field_name(&node)
         };
-        assert_eq!(name("UIObjectLink").as_deref(), Some("_uIObjectLink"));
+        assert_eq!(name("UIWidgetLink").as_deref(), Some("_uIWidgetLink"));
         assert_eq!(name("Game.Foo<Bar>").as_deref(), Some("_foo_Bar"));
         assert_eq!(
             name("Foo<Bar<int>, string>").as_deref(),
