@@ -32,6 +32,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::formats::json::Json;
 use crate::formats::xml::{Reader as Xml, Tag as Element};
+use crate::generated_code::OnDisk;
+use crate::msbuild::intermediate_folders;
 use crate::wire::{Reader as WireReader, Writer as WireWriter};
 
 /// A path with the length and modification time it was seen at.
@@ -65,6 +67,9 @@ pub struct Project {
     /// Directories whose `.cs` files are compiled, for projects in the SDK
     /// format, which compiles whatever is under it.
     pub roots: Vec<PathBuf>,
+    /// Folders in `roots` that a build writes to, where that is not `obj`:
+    /// the C# there is the build's own.
+    pub intermediates: Vec<PathBuf>,
     /// Files named one by one: the old project format lists them, and a
     /// Unity package cache is outside anything an editor indexes.
     pub files: Vec<PathBuf>,
@@ -168,17 +173,22 @@ impl Project {
     /// for instance — and are kept alongside whatever the project files add.
     #[must_use]
     pub fn discover(root: &Path, symbols: &[String]) -> Self {
-        Self::discover_in(root, symbols, None).0
+        Self::discover_in(root, symbols, None, OnDisk::Checked).0
     }
 
     /// Works out the project in `root`, optionally reusing on-disk discovery
-    /// caches under `cache_dir`, and also returns Unity's generated-code
-    /// folders so a session need not scan `Library/Bee` again.
+    /// caches under `cache_dir`, and also returns the folders of generated
+    /// code so a session need not scan `Library/Bee` again. `trusted` says
+    /// that the code a host keeps on disk is as fresh as it can be: see
+    /// [`crate::generated_code`].
     pub(crate) fn discover_in(
         root: &Path,
         symbols: &[String],
         cache_dir: Option<&Path>,
+        on_disk: OnDisk,
     ) -> (Self, Vec<PathBuf>) {
+        // The scan finds the scripts of each assembly only to check stamps.
+        let checked = on_disk == OnDisk::Checked;
         // Unity writes its project files beside `Assets/`. A Unity project
         // without them there is described by the editor, not by whatever
         // `.csproj` a tool in a subfolder brought: a source generator's
@@ -195,7 +205,7 @@ impl Project {
         let mut unity_scan: Option<UnityScan> = None;
         let mut project = if paths.is_empty() {
             if let Some(unity) = unity.as_deref() {
-                let scan = UnityScan::run(unity, true);
+                let scan = UnityScan::run(unity, true, checked);
                 let project = unity_project(unity, &scan);
                 unity_scan = Some(scan);
                 project
@@ -223,7 +233,7 @@ impl Project {
         }
         let mut generated_folders = Vec::new();
         if let Some(unity) = unity.as_deref() {
-            let scan = unity_scan.unwrap_or_else(|| UnityScan::run(unity, false));
+            let scan = &*unity_scan.get_or_insert_with(|| UnityScan::run(unity, false, checked));
             // Every assembly definition is an assembly, project file or not:
             // Unity writes the files only when an editor asks it to.
             let mut assembly_set: HashSet<String> = project.assemblies.iter().cloned().collect();
@@ -233,14 +243,6 @@ impl Project {
                     project
                         .language_versions
                         .push(UNITY_LANGUAGE_VERSION.to_string());
-                }
-            }
-            // Unity's generators write each assembly's code to a folder of
-            // its name.
-            let generated = unity.join("Temp/GeneratedCode");
-            for (index, name) in project.assemblies.iter().enumerate() {
-                if let Ok(index) = u16::try_from(index) {
-                    project.owned_folders.push((generated.join(name), index));
                 }
             }
             // Which assembly a script goes into is Unity's rule, by the folders
@@ -377,27 +379,71 @@ impl Project {
                     .filter_map(|reference| index_of.get(reference.as_str()).copied())
                     .collect();
             }
-            // Tens of thousands of generated files against tens of thousands
-            // listed: a search of the list for each took half a minute.
-            let mut listed: HashSet<PathBuf> = project.files.iter().cloned().collect();
-            generated_folders = unity_generated_folders(unity);
-            let (generated, copies) = unity_generated_files(&generated_folders, cache_dir);
-            for path in generated {
-                if listed.insert(path.clone()) {
-                    project.files.push(path);
-                }
+            if on_disk != OnDisk::Ignored {
+                generated_folders = unity_generated_folders(unity);
             }
-            // A copy compiled once is each assembly's that had one.
-            let copied: Vec<&Path> = copies.iter().map(|(_, copy)| copy.as_path()).collect();
-            for ((kept, _), owner) in copies.iter().zip(project.owners_of(&copied)) {
-                if owner != u16::MAX {
-                    project.shared_files.push((kept.clone(), owner));
-                }
-            }
+        }
+        if on_disk != OnDisk::Ignored {
+            project.add_generated(
+                root,
+                unity.as_deref(),
+                &mut generated_folders,
+                cache_dir,
+                unity_scan.as_ref().filter(|_| checked),
+                on_disk == OnDisk::Trusted,
+            );
         }
         drop(generating);
         project.override_symbols(symbols);
         (project, generated_folders)
+    }
+
+    /// Adds the code generators left on disk: what a host keeps in the
+    /// project ([`crate::generated_code::folder`]) and what Unity wrote,
+    /// each assembly's from one of them.
+    fn add_generated(
+        &mut self,
+        root: &Path,
+        unity: Option<&Path>,
+        folders: &mut Vec<PathBuf>,
+        cache_dir: Option<&Path>,
+        scan: Option<&UnityScan>,
+        trusted: bool,
+    ) {
+        folders.push(crate::generated_code::folder(root));
+        // Each assembly's code is in a folder of its name.
+        let by_name = folders
+            .last()
+            .cloned()
+            .into_iter()
+            .chain(unity.map(|unity| unity.join("Temp/GeneratedCode")));
+        for folder in by_name {
+            for (index, name) in self.assemblies.iter().enumerate() {
+                if let Ok(index) = u16::try_from(index) {
+                    self.owned_folders.push((folder.join(name), index));
+                }
+            }
+        }
+        let refused = crate::generated_code::refused(root, scan, trusted);
+        let (generated, copies) = generated_files(folders, &refused, cache_dir);
+        if generated.is_empty() {
+            return;
+        }
+        // Tens of thousands of generated files against tens of thousands
+        // listed: a search of the list for each took half a minute.
+        let mut listed: HashSet<PathBuf> = self.files.iter().cloned().collect();
+        for path in generated {
+            if listed.insert(path.clone()) {
+                self.files.push(path);
+            }
+        }
+        // A copy compiled once is each assembly's that had one.
+        let copied: Vec<&Path> = copies.iter().map(|(_, copy)| copy.as_path()).collect();
+        for ((kept, _), owner) in copies.iter().zip(self.owners_of(&copied)) {
+            if owner != u16::MAX {
+                self.shared_files.push((kept.clone(), owner));
+            }
+        }
     }
 
     /// Applies the caller's symbols over what the project files and Unity's
@@ -489,14 +535,19 @@ impl Project {
     #[must_use]
     pub fn compiles(&self, path: &Path) -> bool {
         (self.everything && !in_ignored_folder(path))
-            || (self.roots.iter().any(|root| path.starts_with(root)) && !in_build_output(path))
+            || (self.roots.iter().any(|root| path.starts_with(root))
+                && !in_build_output(path)
+                && !self
+                    .intermediates
+                    .iter()
+                    .any(|folder| path.starts_with(folder)))
     }
 }
 
 /// A folder whose name ends in `~`: Unity imports nothing from it, which is
 /// where packages keep samples and documentation that are compiled only once
 /// copied into a project.
-fn in_ignored_folder(path: &Path) -> bool {
+pub(crate) fn in_ignored_folder(path: &Path) -> bool {
     path.parent().is_some_and(|folder| {
         folder
             .components()
@@ -532,7 +583,7 @@ const SKIPPED: &[&str] = &[
 /// A solution says which ones, when there is one; a Unity project has it at
 /// its root, or one folder down when the repository holds more than the
 /// project. Without one, every `.csproj` a few levels down counts.
-fn project_files(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn project_files(root: &Path) -> Vec<PathBuf> {
     let mut solutions = solutions_in(root);
     if solutions.is_empty() {
         for child in subdirectories(root) {
@@ -579,7 +630,7 @@ fn solutions_in(directory: &Path) -> Vec<PathBuf> {
     solutions
 }
 
-fn subdirectories(directory: &Path) -> Vec<PathBuf> {
+pub(crate) fn subdirectories(directory: &Path) -> Vec<PathBuf> {
     read_dir_kinds(directory)
         .into_iter()
         .filter(|(path, is_dir)| *is_dir && !is_skipped(path))
@@ -603,7 +654,7 @@ pub(crate) fn entry_is_dir(entry: &std::fs::DirEntry) -> Option<bool> {
 
 /// The entries of a directory with whether each is one, as the listing
 /// says it: no `stat` a file, which in a folder of thousands adds up.
-fn read_dir_kinds(directory: &Path) -> Vec<(PathBuf, bool)> {
+pub(crate) fn read_dir_kinds(directory: &Path) -> Vec<(PathBuf, bool)> {
     std::fs::read_dir(directory)
         .map(|entries| {
             entries
@@ -890,7 +941,7 @@ fn solution_projects(solution: &Path) -> Vec<PathBuf> {
 /// `a/b/../c` as `a/c`, without asking the disk: a file reached through a
 /// shared project's `..\` must be the same path the editor has for it, or
 /// it is compiled twice and every type in it declared twice.
-fn normalized(path: &Path) -> PathBuf {
+pub(crate) fn normalized(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -907,7 +958,7 @@ fn normalized(path: &Path) -> PathBuf {
 }
 
 /// MSBuild writes paths with backslashes, whatever it runs on.
-fn native_path(path: &str) -> PathBuf {
+pub(crate) fn native_path(path: &str) -> PathBuf {
     PathBuf::from(path.trim().replace('\\', "/"))
 }
 
@@ -915,21 +966,27 @@ fn native_path(path: &str) -> PathBuf {
 
 /// What one `.csproj` says.
 #[derive(Default, Debug)]
-struct ProjectFile {
+pub(crate) struct ProjectFile {
     /// The project file itself.
     path: PathBuf,
     /// The projects it references, by their files.
     project_references: Vec<PathBuf>,
-    directory: PathBuf,
+    /// Those of them that build its analyzers: referenced with
+    /// `OutputItemType="Analyzer"`.
+    pub(crate) generator_projects: Vec<PathBuf>,
+    /// `<Analyzer>` and `<AdditionalFiles>` items.
+    pub(crate) analyzers: Vec<PathBuf>,
+    pub(crate) additional_files: Vec<PathBuf>,
+    pub(crate) directory: PathBuf,
     /// `<Project Sdk="...">`: the SDK format, which compiles every file under
     /// the project's folder and adds the framework by itself.
-    sdk: Option<String>,
-    assembly_name: String,
+    pub(crate) sdk: Option<String>,
+    pub(crate) assembly_name: String,
     /// `<LangVersion>`, as written.
-    language_version: Option<String>,
-    frameworks: Vec<String>,
+    pub(crate) language_version: Option<String>,
+    pub(crate) frameworks: Vec<String>,
     defines: Vec<String>,
-    hint_paths: Vec<PathBuf>,
+    pub(crate) hint_paths: Vec<PathBuf>,
     compile: Vec<PathBuf>,
     implicit_usings: bool,
     /// `<Using>` items: the namespace or type, whether it is `static`, and
@@ -941,7 +998,7 @@ struct ProjectFile {
     /// `<WarningLevel>` and `<NoWarn>`.
     warnings: WarningOptions,
     /// `<Nullable>`.
-    nullable: bool,
+    pub(crate) nullable: bool,
 }
 
 /// Whether an MSBuild condition holds, as far as comparing strings says:
@@ -1099,7 +1156,7 @@ fn wildcard(pattern: &str, name: &str) -> bool {
 }
 
 impl ProjectFile {
-    fn read(path: &Path) -> Option<Self> {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?;
         let directory = path.parent().unwrap_or(Path::new("")).to_path_buf();
         let mut project = Self {
@@ -1211,6 +1268,26 @@ impl ProjectFile {
                             .project_references
                             .push(normalized(&project.directory.join(native_path(include))));
                     }
+                    if element.attribute("OutputItemType") == Some("Analyzer") {
+                        project.last_reference_is_generator();
+                    }
+                }
+                // The same, as an element of its own inside the reference.
+                "OutputItemType" => {
+                    if element.text.as_deref().map(str::trim) == Some("Analyzer") {
+                        project.last_reference_is_generator();
+                    }
+                }
+                "Analyzer" | "AdditionalFiles" => {
+                    let items = element
+                        .attribute("Include")
+                        .map_or_else(Vec::new, |include| {
+                            compile_items(&project.directory, include)
+                        });
+                    match element.name {
+                        "Analyzer" => project.analyzers.extend(items),
+                        _ => project.additional_files.extend(items),
+                    }
                 }
                 "Compile" => {
                     // In the SDK format a glob only repeats what is compiled
@@ -1241,6 +1318,25 @@ impl ProjectFile {
             project.read_shared(&targets, &framework, 0);
         }
         Some(project)
+    }
+
+    fn last_reference_is_generator(&mut self) {
+        if let Some(reference) = self.project_references.last()
+            && !self.generator_projects.contains(reference)
+        {
+            self.generator_projects.push(reference.clone());
+        }
+    }
+
+    /// Every symbol its files are compiled with.
+    pub(crate) fn symbols(&self) -> Vec<String> {
+        let mut symbols = self.defines.clone();
+        for symbol in self.implicit_defines() {
+            if !symbols.contains(&symbol) {
+                symbols.push(symbol);
+            }
+        }
+        symbols
     }
 
     /// What a `Directory.Build.props` says that this reads: properties,
@@ -1498,6 +1594,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
     let mut references = References::default();
     let mut symbols: Vec<String> = Vec::new();
     let mut roots = Vec::new();
+    let mut intermediates = Vec::new();
     let mut compile = Vec::new();
     let mut generated = String::new();
     let mut seen_symbols: HashSet<String> = HashSet::new();
@@ -1507,6 +1604,12 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
         references.add(path, &built);
         references.named.insert(path.clone());
     }
+    let sdk_projects: Vec<&Path> = files
+        .iter()
+        .filter(|file| file.sdk.is_some())
+        .map(|file| file.path.as_path())
+        .collect();
+    let mut folders = intermediate_folders(&sdk_projects).into_iter();
     for file in &files {
         for symbol in file.defines.iter().cloned().chain(file.implicit_defines()) {
             if seen_symbols.insert(symbol.clone()) {
@@ -1515,8 +1618,12 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
         }
         if file.sdk.is_some() {
             roots.push(file.directory.clone());
-            for path in assets_references(&file.directory) {
+            let intermediate = folders.next().expect("one for each SDK project");
+            for path in assets_references(&intermediate) {
                 references.add_newer(&path, &built);
+            }
+            if !in_build_output(&intermediate) {
+                intermediates.push(intermediate);
             }
         }
         compile.extend(file.compile.iter().cloned());
@@ -1564,13 +1671,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
             .unwrap_or_else(|| {
                 assemblies.push(file.assembly_name.clone());
                 language_versions.push(file.language_version.clone().unwrap_or_default());
-                let mut defines = file.defines.clone();
-                for symbol in file.implicit_defines() {
-                    if !defines.contains(&symbol) {
-                        defines.push(symbol);
-                    }
-                }
-                assembly_symbols.push(defines);
+                assembly_symbols.push(file.symbols());
                 assembly_warnings.push(file.warnings.clone());
                 assembly_nullable.push(file.nullable);
                 assemblies.len() - 1
@@ -1609,6 +1710,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
         kind: ProjectKind::Msbuild,
         projects: files.len(),
         roots,
+        intermediates,
         files: compile,
         everything: false,
         references: references.paths,
@@ -1736,18 +1838,21 @@ fn assembly_version(path: &Path) -> Option<[u32; 4]> {
 
 // MARK: - packages
 
-/// The package assemblies a restore resolved for a project, transitively.
+/// The package assemblies a restore resolved for a project, transitively,
+/// from the project's folder for such things ([`intermediate_folders`]).
 ///
-/// `obj/project.assets.json` is what the build itself reads for this, so it
-/// is exactly right, and it exists whenever the project has been restored —
+/// `project.assets.json` is what the build itself reads for this, so it is
+/// exactly right, and it exists whenever the project has been restored —
 /// which any project that has been built once has been.
-fn assets_references(project: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(project.join("obj/project.assets.json")) else {
-        return Vec::new();
-    };
-    let Some(json) = Json::parse(text.as_bytes()) else {
-        return Vec::new();
-    };
+fn assets_references(intermediate: &Path) -> Vec<PathBuf> {
+    std::fs::read_to_string(intermediate.join("project.assets.json"))
+        .ok()
+        .and_then(|text| Json::parse(text.as_bytes()))
+        .map_or_else(Vec::new, |assets| package_references(&assets))
+}
+
+/// The assemblies `project.assets.json` says to compile against.
+pub(crate) fn package_references(json: &Json) -> Vec<PathBuf> {
     let folders: Vec<PathBuf> = json
         .get("packageFolders")
         .and_then(Json::as_object)
@@ -1923,14 +2028,26 @@ fn dlls_in(directory: &Path) -> Vec<PathBuf> {
 const GENERATED_CACHE_MAGIC: &[u8] = b"rln-gen-1";
 const GENERATED_CACHE_VERSION: u32 = 1;
 
+/// The file one of Unity's own generators writes into every assembly: which
+/// scripts it is made of and which types each declares, for the editor to
+/// read from the built assembly.
+///
+/// It declares one internal class that no code names, and lists every type
+/// of the assembly twice, in comments and as arrays of bytes — for an
+/// assembly of twenty thousand scripts that is a file of 22 MB, parsed on
+/// every compile and in every search for a type it mentions. Nothing the
+/// IDE answers is in it, so it is not compiled here. Hot reload builds the
+/// assembly the editor runs from a folder of its own and keeps the file.
+const UNITY_SCRIPT_LIST: &str = "AssemblyMonoScriptTypes.generated.cs";
+
 /// Where Unity leaves what its source generators wrote.
 ///
 /// Unity runs the generators itself, on every script compilation, and does
-/// not commit their output anywhere a project file would name. What it does
-/// is hand the compiler a folder to write it to: `-generatedfilesout:` in
-/// the response files under `Library/Bee`, one per assembly. Where those say
-/// nothing, `Temp/GeneratedCode`, which is where Unity has put it all along.
-/// Both are read; a folder that is not there is simply empty.
+/// not commit their output anywhere a project file would name. What some
+/// versions do is hand the compiler a folder to write it to:
+/// `-generatedfilesout:` in the response files under `Library/Bee`, one per
+/// assembly, or `Temp/GeneratedCode` where those say nothing. Both are read;
+/// a folder that is not there is simply empty.
 fn unity_generated_folders(unity: &Path) -> Vec<PathBuf> {
     let mut folders = vec![unity.join("Temp/GeneratedCode")];
     let mut responses = Vec::new();
@@ -2026,7 +2143,7 @@ fn rsp_under(directory: &Path, depth: usize, found: &mut Vec<Stamped>) {
     }
 }
 
-/// Persisted state for [`unity_generated_files`].
+/// Persisted state for [`generated_files`].
 struct GeneratedDiskCache {
     /// Sorted by path: `(path, (len, modified_ns), content_hash)`.
     entries: Vec<(PathBuf, (u64, u128), u64)>,
@@ -2098,14 +2215,21 @@ fn write_generated_cache(
     }
 }
 
-/// Every file Unity's source generators wrote, once each.
+/// Every file source generators wrote into `folders`, once each, passing over
+/// the folders in `refused`.
 ///
 /// Rustlyn compiles a Unity project as one compilation rather than one per
 /// assembly, so a generator that writes the same file into every assembly
 /// it runs on would declare everything in it as many times. The same text
 /// is kept once; different text declaring the same name in two assemblies
 /// is not told apart, and shows as the duplicate it would be in one.
-fn unity_generated_files(folders: &[PathBuf], cache_dir: Option<&Path>) -> GeneratedListing {
+///
+/// [`UNITY_SCRIPT_LIST`] is left out.
+fn generated_files(
+    folders: &[PathBuf],
+    refused: &HashSet<PathBuf>,
+    cache_dir: Option<&Path>,
+) -> GeneratedListing {
     let seeds: Vec<(PathBuf, usize, u8)> = folders
         .iter()
         .filter(|folder| folder.is_dir())
@@ -2121,9 +2245,13 @@ fn unity_generated_files(folders: &[PathBuf], cache_dir: Option<&Path>) -> Gener
             if is_dir {
                 // Unlike the project walk, no folder name is skipped: an assembly
                 // may be called anything.
-                return depth < 8;
+                return depth < 8 && !refused.contains(&path);
             }
-            if path.extension().is_some_and(|extension| extension == "cs") {
+            if path.extension().is_some_and(|extension| extension == "cs")
+                && path
+                    .file_name()
+                    .is_none_or(|name| name != UNITY_SCRIPT_LIST)
+            {
                 let is_regular = entry.file_type().is_ok_and(|kind| kind.is_file());
                 local.push((path, entry_stamp(entry, is_regular)));
             }
@@ -2273,11 +2401,14 @@ pub fn files_under(directory: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// The folders under `root` that hold what Unity's source generators wrote:
-/// none, when `root` is not a Unity project.
+/// The folders under `root` that hold what source generators wrote: Unity's
+/// own, and the one a host keeps their code in.
 #[must_use]
 pub fn generated_folders(root: &Path) -> Vec<PathBuf> {
-    unity_root(root).map_or_else(Vec::new, |unity| unity_generated_folders(&unity))
+    let mut folders =
+        unity_root(root).map_or_else(Vec::new, |unity| unity_generated_folders(&unity));
+    folders.push(crate::generated_code::folder(root));
+    folders
 }
 
 /// Whether `path` is source a generator wrote rather than a person:
@@ -2306,16 +2437,18 @@ struct AsmdefInfo {
 /// Everything Unity discovery needs from `Assets/`, `Packages/`,
 /// `Library/PackageCache/`, and non-skipped top-level folders, collected in
 /// a single parallel directory walk without per-file `stat` syscalls.
-struct UnityScan {
+pub(crate) struct UnityScan {
     definitions: Vec<AsmdefInfo>,
     references: Vec<(PathBuf, String)>,
     editor_dirs: Vec<PathBuf>,
     package_cache_cs: Vec<PathBuf>,
     dlls: Vec<PathBuf>,
+    /// Every script, where asked for.
+    pub(crate) scripts: Vec<PathBuf>,
 }
 
 impl UnityScan {
-    fn run(unity: &Path, collect_dlls: bool) -> Self {
+    pub(crate) fn run(unity: &Path, collect_dlls: bool, collect_scripts: bool) -> Self {
         let assets = unity.join("Assets");
         let packages = unity.join("Packages");
         let package_cache = unity.join("Library/PackageCache");
@@ -2360,6 +2493,7 @@ impl UnityScan {
             editor_dirs: Vec<PathBuf>,
             package_cache_cs: Vec<PathBuf>,
             dlls: Vec<PathBuf>,
+            scripts: Vec<PathBuf>,
         }
 
         let parts = walk_dirs_parallel(
@@ -2382,8 +2516,13 @@ impl UnityScan {
                     return false;
                 };
                 match ext {
-                    "cs" if tag == ZONE_PACKAGE_CACHE => {
-                        local.package_cache_cs.push(path);
+                    "cs" => {
+                        if collect_scripts {
+                            local.scripts.push(path.clone());
+                        }
+                        if tag == ZONE_PACKAGE_CACHE {
+                            local.package_cache_cs.push(path);
+                        }
                     }
                     "asmdef" => {
                         let modified = entry.metadata().ok().and_then(|meta| meta.modified().ok());
@@ -2409,7 +2548,9 @@ impl UnityScan {
         let mut editor_dirs = Vec::new();
         let mut package_cache_cs = Vec::new();
         let mut dlls = Vec::new();
+        let mut scripts = Vec::new();
         for part in parts {
+            scripts.extend(part.scripts);
             markers.extend(part.markers);
             editor_dirs.extend(part.editor_dirs);
             package_cache_cs.extend(part.package_cache_cs);
@@ -2419,6 +2560,7 @@ impl UnityScan {
         editor_dirs.sort();
         package_cache_cs.sort();
         dlls.sort();
+        scripts.sort();
 
         enum ParsedMarker {
             Def(AsmdefInfo),
@@ -2493,13 +2635,14 @@ impl UnityScan {
             editor_dirs,
             package_cache_cs,
             dlls,
+            scripts,
         }
     }
 
     /// The assemblies a Unity project compiles: the predefined ones, and one
     /// for each assembly definition anywhere in the project or its packages
     /// (including local packages referenced via `file:` outside `Packages/`).
-    fn assembly_names(&self) -> Vec<String> {
+    pub(crate) fn assembly_names(&self) -> Vec<String> {
         let mut names: Vec<String> = [
             "Assembly-CSharp",
             "Assembly-CSharp-Editor",
@@ -2536,7 +2679,7 @@ impl UnityScan {
     /// under `Assets/` goes into the predefined assemblies — the editor ones
     /// for an `Editor` folder, the first-pass ones under `Plugins` and
     /// `Standard Assets`.
-    fn ownership(&self, unity: &Path, assemblies: &[String]) -> Vec<(PathBuf, u16)> {
+    pub(crate) fn ownership(&self, unity: &Path, assemblies: &[String]) -> Vec<(PathBuf, u16)> {
         let index_of: HashMap<&str, u16> = assemblies
             .iter()
             .enumerate()
@@ -2648,6 +2791,7 @@ fn unity_project(project: &Path, scan: &UnityScan) -> Project {
         kind: ProjectKind::Unity,
         projects: 0,
         roots: Vec::new(),
+        intermediates: Vec::new(),
         files,
         everything: true,
         references: references.paths,
@@ -2901,7 +3045,7 @@ const UNITY_LANGUAGE_VERSION: &str = "9.0";
 
 /// The Unity project at `root`, or in the one folder under it that holds
 /// one — a game's repository often has the project a level down.
-fn unity_root(root: &Path) -> Option<PathBuf> {
+pub(crate) fn unity_root(root: &Path) -> Option<PathBuf> {
     if is_unity(root) {
         return Some(root.to_path_buf());
     }
@@ -2995,6 +3139,7 @@ fn folder_project(_root: &Path) -> Project {
         kind: ProjectKind::Folder,
         projects: 0,
         roots: Vec::new(),
+        intermediates: Vec::new(),
         files: Vec::new(),
         everything: true,
         references: references.paths,
@@ -3293,6 +3438,27 @@ mod tests {
                 .join("Library/Bee/artifacts/1900b0aE.dag/Game.gen/Player.Health.g.cs")
         ));
         assert!(!is_generated(&folders, &dir.0.join("Assets/Player.cs")));
+    }
+
+    /// Only where generators write: a script of that name is a script.
+    #[test]
+    fn unitys_list_of_scripts_is_not_compiled() {
+        let dir = TempDir::new("scriptlist");
+        unity_with_generated_code(&dir);
+        let list =
+            "// Types: Player\ninternal class UnitySourceGeneratedAssemblyMonoScriptTypes_v1 { }\n";
+        for folder in ["Temp/GeneratedCode/Game/MonoScriptInfoGenerator", "Assets"] {
+            dir.write(&format!("{folder}/{UNITY_SCRIPT_LIST}"), list);
+        }
+        let script = dir.0.join("Assets").join(UNITY_SCRIPT_LIST);
+        let project = Project::discover(&dir.0, &[]);
+        let files = compiled_files(&project, std::slice::from_ref(&script));
+        let lists: Vec<&PathBuf> = files
+            .iter()
+            .filter(|path| path.ends_with(UNITY_SCRIPT_LIST))
+            .collect();
+        assert_eq!(lists, [&script]);
+        assert!(files.iter().any(|path| path.ends_with("Registry.g.cs")));
     }
 
     #[test]
@@ -3937,6 +4103,7 @@ mod tests {
             kind: ProjectKind::Msbuild,
             projects: 1,
             roots: vec![PathBuf::from("/p/App")],
+            intermediates: Vec::new(),
             files: vec![PathBuf::from("/p/Legacy/Old.cs")],
             everything: false,
             references: Vec::new(),
@@ -4053,7 +4220,7 @@ mod tests {
         let g1 = dir.write("Temp/GeneratedCode/A/Shared.g.cs", shared);
         let g2 = dir.write("Temp/GeneratedCode/B/Shared.g.cs", shared);
 
-        let (first, _) = Project::discover_in(&dir.0, &[], Some(&cache));
+        let (first, _) = Project::discover_in(&dir.0, &[], Some(&cache), OnDisk::Checked);
         assert!(generated_cache_path(&cache).is_file());
         assert_eq!(
             first
@@ -4067,13 +4234,13 @@ mod tests {
         assert!(!first.files.contains(&g2));
 
         // Second discovery reads back cleanly from the disk cache.
-        let (second, _) = Project::discover_in(&dir.0, &[], Some(&cache));
+        let (second, _) = Project::discover_in(&dir.0, &[], Some(&cache), OnDisk::Checked);
         assert_eq!(first.files, second.files);
         assert_eq!(first.shared_files, second.shared_files);
 
         // Corrupting the disk cache falls back to recomputing.
         std::fs::write(generated_cache_path(&cache), b"corrupt").expect("write");
-        let (recovered, _) = Project::discover_in(&dir.0, &[], Some(&cache));
+        let (recovered, _) = Project::discover_in(&dir.0, &[], Some(&cache), OnDisk::Checked);
         assert_eq!(first.files, recovered.files);
 
         // Overwriting `g2` in place with different length/content invalidates
@@ -4084,7 +4251,7 @@ mod tests {
             "public static class SharedB { public static int Y = 2; }\n",
         )
         .expect("rewrite");
-        let (updated, _) = Project::discover_in(&dir.0, &[], Some(&cache));
+        let (updated, _) = Project::discover_in(&dir.0, &[], Some(&cache), OnDisk::Checked);
         assert!(updated.files.contains(&g1));
         assert!(updated.files.contains(&g2));
     }

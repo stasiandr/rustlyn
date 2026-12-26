@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rustlyn_emit::hot::{PATCH_ACCESS, Session as Patches, TAIL_SUPPORT, Tails};
-use rustlyn_semantics::Compilation;
+use rustlyn_semantics::{Compilation, Trees};
 use rustlyn_syntax::{ParseOptions, SyntaxTree, parse_with};
 use rustlyn_text::SourceText;
 
@@ -423,11 +423,24 @@ fn disagreeing(one: &[String], other: &[String]) -> HashSet<String> {
         .collect()
 }
 
+/// The file named `name` among `trees`, found by the names alone: a large
+/// compilation lets its trees go, and asking each for its name would parse
+/// the project, file after file, at every save.
+fn named(trees: &Trees, name: &str) -> Option<usize> {
+    (0..trees.len()).find(|&index| {
+        trees
+            .source(index)
+            .is_some_and(|source| source.name() == name)
+    })
+}
+
 /// The IDE's trees of `base` by file name, for [`build_whole`] to take
-/// rather than parse again.
+/// rather than parse again: those at hand, since parsing one here saves it
+/// nothing.
 pub fn parsed_trees(base: &Semantic) -> HashMap<String, SyntaxTree> {
     let trees = base.compilation().trees();
     (0..trees.len())
+        .filter(|&index| trees.is_parsed(index))
         .filter_map(|index| trees.get(index))
         .map(|tree| (tree.source().name().to_string(), tree.clone()))
         .collect()
@@ -518,6 +531,12 @@ pub fn build_whole(
         .collect();
     let images: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
     let compilation = Compilation::create_with_references(trees, &images);
+    // A large compilation lets its trees go once they are declared, and the
+    // whole of it is written here: each is parsed again once, all at a time,
+    // and then stays, or every body parses the files it touches.
+    let trees = compilation.trees();
+    let _kept = trees.keep_all();
+    crate::semantic::parallel(trees.len(), |index| drop(trees.get(index)));
     let _emitting = rustlyn_semantics::timing::phase("whole: emit and write");
     let tails = Tails::choose(&compilation);
     let (_, emitted, skipped) = rustlyn_emit::incremental_with(
@@ -651,10 +670,8 @@ impl Hot {
     pub fn base_text(&self, path: &Path) -> Option<String> {
         let name = path.display().to_string();
         let trees = self.base.compilation().trees();
-        (0..trees.len())
-            .filter_map(|index| trees.get(index))
-            .find(|tree| tree.source().name() == name)
-            .map(|tree| tree.source().text().to_string())
+        let source = trees.source(named(trees, &name)?)?;
+        Some(source.text().to_string())
     }
 
     #[must_use]
@@ -695,10 +712,7 @@ impl Hot {
     fn read_otherwise(&self, current: &Semantic, paths: &[String]) -> Option<String> {
         let trees = current.compilation().trees();
         for path in paths {
-            let Some(tree) = (0..trees.len())
-                .filter_map(|index| trees.get(index))
-                .find(|tree| tree.source().name() == path)
-            else {
+            let Some(tree) = named(trees, path).and_then(|index| trees.get(index)) else {
                 continue;
             };
             let disagree = disagreeing(tree.defined(), &self.response.defines);
@@ -814,6 +828,31 @@ impl Hot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Finding a file parses none: a save of a project of fifty thousand
+    /// files parsed them all, one after another, before its patch was made.
+    #[test]
+    fn a_file_is_found_by_its_name_without_parsing_any() {
+        let sources = (0..80)
+            .map(|index| SourceText::new(format!("{index}.cs"), format!("class C{index} {{ }}")))
+            .collect();
+        let compilation =
+            Compilation::parse_with_references(sources, &ParseOptions::default(), &[]);
+        let trees = compilation.trees();
+        let parsed = || {
+            (0..trees.len())
+                .filter(|&index| trees.is_parsed(index))
+                .count()
+        };
+        let before = parsed();
+        let found = named(trees, "79.cs").expect("it is there");
+        assert_eq!(
+            trees.source(found).map(|source| source.text()),
+            Some("class C79 { }")
+        );
+        assert_eq!(named(trees, "80.cs"), None);
+        assert_eq!(parsed(), before);
+    }
 
     #[test]
     fn the_symbols_an_if_asks_about_are_found_and_nothing_else() {

@@ -118,6 +118,47 @@ bounded:
   **1.91 s → 0.24 s** (8×), `derive indexes` **2.20 s → 0.28 s** (7.9×),
   `save_compilation` **2.60 s → 1.40 s**, cold session peak RAM **5.06 GB → 3.58 GB**
   (−29%), warm `load_compilation` peak RAM **1.34 GB → 1.07 GB** (−21%).
+* **Nothing parsed twice, nothing kept twice (`rustlyn-semantics`, `rustlyn-ide`,
+  `rustlyn-lsp`):** who derives from whom is found from the headers of types alone, which
+  are cut out of each file while it is parsed; the outlines of a project are one file and
+  are not held in memory beside the compilation; Unity's list of an assembly's scripts is
+  neither generated nor compiled; the list of a file's tokens is allocated once and used
+  again for the thread's next file, where threads that parse at once waited for each other
+  in the allocator; the server exits without waiting for a compile or a
+  snapshot, whose partial file the next one removes. Measured through the server on a
+  56,000-file Unity project (138 projects, 344 references, Windows x64), the best of two
+  rounds, the last row a single one:
+
+  | | before | after |
+  |---|---|---|
+  | cold open to a compilation | 25.6 s | **13.3 s** |
+  | peak of a cold open | 4.1 GiB | **1.9 GiB** |
+  | snapshot after a cold open | 11.7 s | **2.0 s** |
+  | recompilation after a new member | 17 s | **10 s** |
+  | references of a type | 5.0 s | **0.3 s** |
+  | memory after searches | 3.1 GiB | **1.6 GiB** |
+  | exit right after a save | 50 s | **0.7 s** |
+
+  A saved body is recompiled in the time it was, 3 s.
+* **An edit takes in the files edited (`rustlyn-semantics`, `rustlyn-ide`):** see
+  [editor.md](editor.md#the-compilation) for how. The symbol table and the list of what
+  each file declares are shared between the compilations before and after, a snapshot is
+  read on every core, generators run side by side over files without bodies, and the
+  trees of a large project are dropped on every core. Measured on a process that loads
+  the snapshot, compiles with four in-process generators and asks about the edited files,
+  on a 37,000-file Unity project (25,000 more files generated, 370 MB snapshot, Windows
+  x64). The time is of loading and compiling, the memory of the whole process:
+
+  | | before | after |
+  |---|---|---|
+  | load the snapshot | 1.4 s | **0.45 s** |
+  | nothing changed | 2.4 s, 1.4 GiB | **1.3 s, 1.4 GiB** |
+  | an edit inside a method | 12.2 s, 5.1 GiB | **2.9 s, 1.9 GiB** |
+  | a new method or field | 14.6 s, 5.0 GiB | **4.3 s, 2.8 GiB** |
+  | a new file | 14.6 s, 5.0 GiB | **4.3 s, 2.8 GiB** |
+* **Is the generated code fresh (`rustlyn_ide::generated_code`):** every file 80 assemblies
+  are made of is looked at once, with the scan that finds the project's scripts anyway:
+  some **0.35 s** of a start without a server.
 
 ## Editor numbers
 

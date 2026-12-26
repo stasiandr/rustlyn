@@ -74,6 +74,7 @@
 //! declare everything twice.
 
 pub mod morpeh;
+pub(crate) mod skeleton;
 pub mod syntax;
 
 use std::collections::{HashMap, HashSet};
@@ -185,6 +186,14 @@ pub trait SourceGenerator: Send + Sync {
         String::new()
     }
 
+    /// Whether it reads more of a file than what it declares: anything
+    /// inside a method. One that does not is shown each file with its
+    /// blocks emptied and without comments, which is far less to parse for
+    /// a large project, and nothing at all after an edit inside a method.
+    fn reads_bodies(&self) -> bool {
+        true
+    }
+
     /// The files to add. It must give the same output for the same input:
     /// the output is compared with the last compilation's, not trusted.
     fn generate(&self, input: &GeneratorInput<'_>) -> Vec<GeneratedSource>;
@@ -240,6 +249,10 @@ impl Folder {
 impl SourceGenerator for Folder {
     fn name(&self) -> &str {
         "Folder"
+    }
+
+    fn reads_bodies(&self) -> bool {
+        false
     }
 
     fn state(&self) -> String {
@@ -366,6 +379,11 @@ impl Generators {
             .collect()
     }
 
+    /// Whether one of them reads what is inside methods.
+    pub(crate) fn read_bodies(&self) -> bool {
+        self.list.iter().any(|generator| generator.reads_bodies())
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<dyn SourceGenerator>> {
         self.list.iter()
     }
@@ -406,11 +424,33 @@ impl Generation {
         let mut taken: HashMap<PathBuf, usize> = HashMap::new();
         let mut out = Vec::new();
         let mut complete: HashSet<u16> = HashSet::new();
-        for generator in self.generators.iter() {
-            let timing = rustlyn_semantics::timing::phase("source generators");
-            let written = generator.generate(&input);
-            let covered = generator.complete_for(&input);
-            drop(timing);
+        // None sees what another writes, so they run side by side.
+        let timing = rustlyn_semantics::timing::phase("source generators");
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let input = &input;
+            let running: Vec<_> = self
+                .generators
+                .iter()
+                .map(|generator| {
+                    std::thread::Builder::new()
+                        .stack_size(64 << 20)
+                        .spawn_scoped(scope, move || {
+                            (generator.generate(input), generator.complete_for(input))
+                        })
+                        .expect("a thread for a generator")
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|generator| {
+                    generator
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        drop(timing);
+        for (generator, (written, covered)) in self.generators.iter().zip(results) {
             for source in written {
                 if self.skip.contains(&source.assembly) || complete.contains(&source.assembly) {
                     continue;
@@ -476,6 +516,7 @@ mod tests {
             kind: ProjectKind::Msbuild,
             projects: 1,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),

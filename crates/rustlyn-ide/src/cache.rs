@@ -39,8 +39,6 @@ pub enum Layer {
     Lines,
     /// The outline of one file: layer 3.
     Outline,
-    /// One file's contribution to the project index: layer 4.
-    FileSymbols,
     /// The surface of one assembly: layer 5.
     AssemblySurface,
     /// One decompiled type: layer 5.
@@ -53,7 +51,6 @@ impl Layer {
         match self {
             Self::Lines => "lines",
             Self::Outline => "outline",
-            Self::FileSymbols => "symbols",
             Self::AssemblySurface => "assembly",
             Self::DecompiledType => "decompiled",
         }
@@ -683,7 +680,7 @@ mod tests {
         let file = dir.join("a.cs");
         write(&file, "class A {}");
         let cache = Cache::in_memory(1 << 20);
-        for layer in [Layer::Outline, Layer::Lines, Layer::FileSymbols] {
+        for layer in [Layer::Outline, Layer::Lines, Layer::AssemblySurface] {
             let key = Key::new(layer, &file);
             let Lookup::Miss(_, print) = cache.lookup::<Counted>(&key, &file).expect("lookup")
             else {

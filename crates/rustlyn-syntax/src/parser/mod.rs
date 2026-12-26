@@ -32,7 +32,7 @@ use rustlyn_text::{SourceText, TextSpan};
 use facts::Precedence;
 
 use crate::green::{GreenCache, GreenElement, GreenNode, GreenToken, green_token, green_token_as};
-use crate::{ParseOptions, SyntaxKind, SyntaxTree, Token, tokenize_with};
+use crate::{ParseOptions, SyntaxKind, SyntaxTree, Token, lexer::tokenize_into};
 
 /// Parses a source file into a syntax tree.
 ///
@@ -47,7 +47,7 @@ pub fn parse(source: SourceText) -> SyntaxTree {
 /// Parses a source file with the given options.
 #[must_use]
 pub fn parse_with(source: SourceText, options: &ParseOptions) -> SyntaxTree {
-    let lexed = tokenize_with(&source, options);
+    let lexed = tokenize_into(&source, options, TOKENS.with(std::cell::RefCell::take));
     let definitions = lexed.definitions;
     let mut parser = Parser::new(source.clone(), lexed.tokens, lexed.diagnostics);
     parser.unions = options
@@ -72,6 +72,11 @@ pub fn parse_with(source: SourceText, options: &ParseOptions) -> SyntaxTree {
             &[],
         )
     });
+    let mut tokens = std::mem::take(&mut parser.tokens);
+    if tokens.capacity() <= KEPT_TOKENS {
+        tokens.clear();
+        TOKENS.with(|kept| *kept.borrow_mut() = tokens);
+    }
     diagnostics.extend(parser.diagnostics.into_iter().map(Rc::unwrap_or_clone));
     diagnostics.extend(too_deep);
     diagnostics.sort();
@@ -704,7 +709,16 @@ fn node(kind: SyntaxKind, children: Vec<GreenElement>) -> GreenElement {
     GreenElement::Node(NODES.with(|nodes| nodes.borrow_mut().node(kind, children)))
 }
 
+/// The longest list of tokens a thread keeps for its next file, some two
+/// megabytes: a file of a hundred thousand tokens is no reason to hold on to
+/// what it took.
+const KEPT_TOKENS: usize = 1 << 14;
+
 thread_local! {
+    /// The memory of the last file's tokens. A thread that parses many files
+    /// asks for it once, and does not wait for the others' turn in the
+    /// allocator with each.
+    static TOKENS: std::cell::RefCell<Vec<Token>> = const { std::cell::RefCell::new(Vec::new()) };
     static GREEN: std::cell::RefCell<Option<GreenCache>> = const { std::cell::RefCell::new(None) };
     static NODES: std::cell::RefCell<crate::green::NodeCache> =
         std::cell::RefCell::new(crate::green::NodeCache::default());

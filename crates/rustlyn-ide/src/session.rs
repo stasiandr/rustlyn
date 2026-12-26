@@ -30,10 +30,12 @@ use crate::cache::{Cache, Key, Layer, Lookup, Statistics};
 use crate::decompile::{AssemblySurface, Failure, MethodBody};
 use crate::document::Document;
 use crate::fingerprint::Fingerprint;
+use crate::generated_code::OnDisk;
 use crate::highlight::{Class, Highlighter};
 use crate::index::{BuildReport, ProjectIndex};
 use crate::navigate::{Miss, definition_at};
 use crate::outline::FileOutline;
+use crate::outlines::Outlines;
 use crate::project::{Project, ProjectKind, compiled_files};
 use crate::semantic::{Completion, Place, Semantic};
 use crate::utf16::Utf16Map;
@@ -173,6 +175,8 @@ struct DecompiledTreeEntry {
 pub struct Session {
     root: PathBuf,
     cache: Arc<Cache>,
+    /// The outline of every file of the project, between builds of `index`.
+    outlines: Outlines,
     options: ParseOptions,
     open: Mutex<HashMap<PathBuf, Open>>,
     /// Each file's text as a compile last read it, by its length and time:
@@ -214,6 +218,8 @@ pub struct Session {
     /// Bumped by `cancel_code_lens`: a count begun under an older value
     /// stops at the next file it would search.
     lens_epoch: std::sync::atomic::AtomicU64,
+    /// What a compile makes of the generated code on disk.
+    generated_on_disk: RwLock<OnDisk>,
 }
 
 /// An assembly's bytes, with the length and modification time they were
@@ -346,10 +352,10 @@ impl Session {
     ) -> Self {
         Self {
             root: root.into(),
-            // 256MB of answers. A Unity project's index is tens of megabytes
-            // and a file's outline is kilobytes, so this holds everything
-            // about a large project and evicts on nothing but a pathological
-            // one.
+            outlines: Outlines::new(cache_directory.as_deref()),
+            // 256MB of answers: the outlines of open files, kilobytes each,
+            // and what was decompiled. The outlines of the whole project are
+            // in its index and in one file of their own.
             cache: Arc::new(Cache::new(cache_directory, 256 << 20)),
             options: ParseOptions::with_symbols(symbols),
             open: Mutex::new(HashMap::new()),
@@ -365,6 +371,7 @@ impl Session {
             hot_generated: RwLock::new(None),
             generators: RwLock::new(crate::generators::Generators::builtin()),
             lens_epoch: std::sync::atomic::AtomicU64::new(0),
+            generated_on_disk: RwLock::new(OnDisk::default()),
         }
     }
 
@@ -395,6 +402,28 @@ impl Session {
             .generators
             .write()
             .unwrap_or_else(|error| error.into_inner()) = generators;
+    }
+
+    /// Takes the generated code on disk as it is from now on, whatever its
+    /// stamps say: for a host that runs the generators itself and compiles
+    /// again when they are done. Without this, code that is not of the
+    /// sources as they are is not read ([`crate::generated_code`]).
+    pub fn trust_generated_code(&self) {
+        self.read_generated_code(OnDisk::Trusted);
+    }
+
+    /// Reads no generated code from disk from now on: the session's own
+    /// generators write for every assembly. For a host that wants the same
+    /// compilation whoever ran generators in the project before, and when.
+    pub fn ignore_generated_code(&self) {
+        self.read_generated_code(OnDisk::Ignored);
+    }
+
+    fn read_generated_code(&self, on_disk: OnDisk) {
+        *self
+            .generated_on_disk
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = on_disk;
     }
 
     /// Where the project's source generators write (see `generated`).
@@ -664,7 +693,7 @@ impl Session {
         let index = Arc::new(ProjectIndex::build(
             &self.root,
             paths,
-            &self.cache,
+            &self.outlines,
             &self.options,
         ));
         let report = index.report();
@@ -872,6 +901,10 @@ impl Session {
             &self.root,
             &self.options.preprocessor_symbols,
             self.cache.directory(),
+            *self
+                .generated_on_disk
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
         );
         self.install_generated_folders(unity_folders.clone());
         // Hot reload compiles what its generators write, which the build
@@ -1030,7 +1063,9 @@ impl Session {
                 unchanged: true,
             };
         }
+        let reading = rustlyn_semantics::timing::phase("read references");
         let references = self.read_references(&project.references);
+        drop(reading);
         let compiled = Compiled {
             kind: project.kind,
             projects: project.projects,
@@ -1046,6 +1081,7 @@ impl Session {
             previous.as_deref(),
             &generation,
         );
+        let installing = rustlyn_semantics::timing::phase("install");
         semantic.set_source_stamps(source_stamps);
         let references = semantic.reference_count();
         *self
@@ -1058,6 +1094,7 @@ impl Session {
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
+        drop(installing);
         self.unsaved
             .store(true, std::sync::atomic::Ordering::Release);
         Compiled {
@@ -1129,6 +1166,7 @@ impl Session {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        remove_abandoned(&path);
         let partial = path.with_extension(format!("{}.partial", std::process::id()));
         let written = std::fs::File::create(&partial)
             .and_then(|mut file| semantic.write_to(&mut file))
@@ -2147,12 +2185,36 @@ fn read_source_with_stamp(path: &Path) -> Option<((u64, u128), String)> {
     Some((stamp, crate::document::decode_source(&bytes)))
 }
 
+/// Removes what processes that ended while they wrote `file` left beside it:
+/// partial copies nothing has been written to for longer than the pauses of
+/// a process still writing one.
+fn remove_abandoned(file: &Path) {
+    const ABANDONED: std::time::Duration = std::time::Duration::from_secs(60);
+    let (Some(folder), Some(stem)) = (file.parent(), file.file_stem()) else {
+        return;
+    };
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let is_partial = path.extension().is_some_and(|end| end == "partial")
+            && path
+                .file_stem()
+                .is_some_and(|name| Path::new(name).file_stem() == Some(stem));
+        let is_old = || {
+            let modified = entry.metadata().and_then(|metadata| metadata.modified());
+            modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > ABANDONED))
+        };
+        if is_partial && is_old() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Collects `(len, modified_ns)` stamps for `paths` in parallel by reading
 /// each shared parent directory once (on Windows NTFS, `DirEntry::metadata()`
 /// comes from `WIN32_FIND_DATAW` with no per-file `stat` syscall), falling
 /// back to `std::fs::metadata` for symlinks, single-file directories, or
 /// case-mismatched paths.
-fn batch_stamps(paths: &[PathBuf]) -> Vec<Option<(u64, u128)>> {
+pub(crate) fn batch_stamps(paths: &[PathBuf]) -> Vec<Option<(u64, u128)>> {
     let mut by_dir: HashMap<&Path, Vec<usize>> = HashMap::new();
     let mut unparented: Vec<usize> = Vec::new();
     for (index, path) in paths.iter().enumerate() {
@@ -2294,18 +2356,24 @@ mod tests {
             "Temp/GeneratedCode/Assembly-CSharp/Game.g.cs",
             "partial class Game { void Made() {} }",
         );
+        let hosts = dir.write(
+            "Library/Rustlyn/Generated/Assembly-CSharp/Game.g.cs",
+            "partial class Game { void Made() {} }",
+        );
         dir.write(
             "Library/PilotHot/generated/Game.g.cs",
             "partial class Game { void Made() {} }",
         );
         let session = Session::new(&dir.0, None, Vec::new());
-        session.reindex(&[game.clone(), unitys.clone()]);
+        // As the server compiles: what its host wrote is on disk, and read.
+        session.trust_generated_code();
+        session.reindex(&[game.clone(), unitys.clone(), hosts.clone()]);
         *session.hot_generated.write().expect("not poisoned") =
             Some(dir.0.join("Library/PilotHot/generated"));
         let compiled = session.compile(&[]);
         assert_eq!(
             compiled.files, 2,
-            "the game and hot reload's copy of what was generated, not Unity's too"
+            "the game and hot reload's copy of what was generated, not Unity's or the host's too"
         );
     }
 
@@ -2647,6 +2715,29 @@ mod tests {
         assert_eq!(report.parsed, 1);
         assert_eq!(report.reused, 2);
         assert_eq!(session.index().by_name("Added").len(), 1);
+    }
+
+    #[test]
+    fn a_partial_copy_is_removed_once_nobody_writes_it() {
+        let dir = TempDir::new("abandoned");
+        let file = dir.0.join("compilation.bin");
+        let [old, new, other] = [
+            "compilation.1.partial",
+            "compilation.2.partial",
+            "other.3.partial",
+        ]
+        .map(|name| dir.write(name, "half"));
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for path in [&old, &other] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(hour_ago))
+                .expect("the time is set");
+        }
+        remove_abandoned(&file);
+        assert!(!old.exists());
+        assert!(new.exists() && other.exists());
     }
 
     #[test]

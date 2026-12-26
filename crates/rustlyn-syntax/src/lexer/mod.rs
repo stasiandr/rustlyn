@@ -28,6 +28,12 @@ use chars::{is_identifier_start, is_whitespace};
 use directives::Preprocessor;
 use interpolation::Interpolation;
 
+/// Fewer bytes than most files have for each token, so that the list of them
+/// is allocated once. Growing it moved hundreds of kilobytes a few times over
+/// for every file, and threads that parse at once waited for each other in
+/// the allocator more than they parsed.
+const BYTES_PER_TOKEN: usize = 5;
+
 /// The result of lexing a whole file.
 #[derive(Debug)]
 pub struct LexResult {
@@ -76,8 +82,18 @@ pub fn tokenize(source: &SourceText) -> LexResult {
 /// Lexes `source` with the given options.
 #[must_use]
 pub fn tokenize_with(source: &SourceText, options: &ParseOptions) -> LexResult {
+    tokenize_into(source, options, Vec::new())
+}
+
+/// The same, with the tokens in `tokens`, an empty list whose memory is used
+/// again.
+pub(crate) fn tokenize_into(
+    source: &SourceText,
+    options: &ParseOptions,
+    mut tokens: Vec<Token>,
+) -> LexResult {
     let mut lexer = Lexer::with_options(source, options);
-    let mut tokens = Vec::new();
+    tokens.reserve(source.text().len() / BYTES_PER_TOKEN + 1);
     loop {
         let token = lexer.next_token();
         let at_end = token.is_end_of_file();

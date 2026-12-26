@@ -140,6 +140,26 @@ where
     })
 }
 
+/// Drops `items` on as many threads as there are cores: letting go of the
+/// syntax trees of a large project, millions of nodes, takes one core as long
+/// as parsing them takes all of them.
+pub fn drop_all<T: Send>(mut items: Vec<T>) {
+    let workers = threads().min(items.len());
+    if workers <= 1 {
+        return;
+    }
+    let share = items.len().div_ceil(workers);
+    let mut shares = Vec::with_capacity(workers);
+    while !items.is_empty() {
+        shares.push(items.split_off(items.len().saturating_sub(share)));
+    }
+    std::thread::scope(|scope| {
+        for share in shares {
+            let _ = scope.spawn(move || drop(share));
+        }
+    });
+}
+
 /// `f` applied to every item, on as many threads as there are cores, the
 /// results in the order of the items.
 ///

@@ -28,8 +28,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustlyn_semantics::{
-    Accessibility, BoundBody, BoundSymbol, Compilation, MethodKind, Modifiers, SemanticModel,
-    SpecialType, Speculation, SymbolId, SymbolKind, Type, TypeKind,
+    Accessibility, BoundBody, BoundSymbol, Compilation, FileEdit, MethodKind, Modifiers,
+    SemanticModel, SpecialType, Speculation, SymbolId, SymbolKind, Type, TypeKind,
 };
 use rustlyn_syntax::{ParseOptions, SyntaxKind, SyntaxNode, SyntaxToken, SyntaxTree, parse_with};
 use rustlyn_text::{SourceText, TextSpan};
@@ -136,6 +136,191 @@ pub struct Semantic {
     generated: std::collections::HashSet<PathBuf>,
     /// What those generators were, by [`crate::generators::Generators::fingerprint`].
     generated_by: Vec<String>,
+    /// What they were shown of each file, where that was what it declares:
+    /// shown the same again, they would write the same.
+    skeletons: HashMap<PathBuf, Arc<str>>,
+    /// How many files were parsed to make it, where it was made of another.
+    edited: Option<usize>,
+}
+
+/// What one compilation is made of.
+struct Files<'a> {
+    project: Project,
+    /// The files, and what the generators wrote after them.
+    sources: Vec<(PathBuf, String)>,
+    /// Which assembly each goes into, and how the files of each are parsed.
+    owners: Vec<u16>,
+    options: HashMap<u16, Arc<ParseOptions>>,
+    references: &'a [(PathBuf, Arc<[u8]>)],
+    reference_stamps: Vec<(PathBuf, Stamp)>,
+}
+
+/// What the generators wrote for a set of files, having seen of each only
+/// what it declares.
+struct Generated {
+    files: Vec<(PathBuf, String, u16)>,
+    /// What wrote it: [`crate::generators::Generators::fingerprint`].
+    by: Vec<String>,
+    /// Of each file, what the generators saw.
+    skeletons: HashMap<PathBuf, Arc<str>>,
+}
+
+impl Generated {
+    fn over(
+        project: &Project,
+        sources: &[(PathBuf, String)],
+        owners: &[u16],
+        options: &HashMap<u16, Arc<ParseOptions>>,
+        previous: Option<&Semantic>,
+        generation: &crate::generators::Generation,
+    ) -> Self {
+        if generation.generators.is_empty() {
+            return Self {
+                files: Vec::new(),
+                by: Vec::new(),
+                skeletons: HashMap::new(),
+            };
+        }
+        let timing = rustlyn_semantics::timing::phase("generate");
+        let by = generation.generators.fingerprint();
+        let boning = rustlyn_semantics::timing::phase("skeletons");
+        let skeletons: Vec<Arc<str>> = parallel(sources.len(), |index| {
+            let (path, text) = &sources[index];
+            let known = previous.and_then(|previous| {
+                let skeleton = previous.skeletons.get(path)?;
+                (previous.text(path)? == text).then(|| skeleton.clone())
+            });
+            known.unwrap_or_else(|| {
+                let source = SourceText::new(path.to_string_lossy(), text.as_str());
+                let tree = parse_with(source, &options[&owners[index]]);
+                crate::generators::skeleton::of(&tree).into()
+            })
+        });
+        drop(boning);
+        // The same generators, shown the same: they would write the same.
+        let same = previous.filter(|previous| {
+            previous.generated_by == by
+                && previous.skeletons.len() == sources.len()
+                && sources
+                    .iter()
+                    .zip(&skeletons)
+                    .all(|((path, _), skeleton)| previous.skeletons.get(path) == Some(skeleton))
+        });
+        let files = match same {
+            Some(previous) => previous.generated_files_with_owners(),
+            None => {
+                let parsing = rustlyn_semantics::timing::phase("parse skeletons");
+                let trees = parallel(sources.len(), |index| {
+                    parse_with(
+                        SourceText::new(sources[index].0.to_string_lossy(), &*skeletons[index]),
+                        &options[&owners[index]],
+                    )
+                });
+                drop(parsing);
+                let files = trees.iter().zip(sources).zip(owners);
+                let files =
+                    files.map(
+                        |((tree, (path, _)), &assembly)| crate::generators::InputFile {
+                            path,
+                            tree,
+                            assembly,
+                        },
+                    );
+                let written = generation.run(project, files.collect());
+                rustlyn_semantics::parallel::drop_all(trees);
+                written
+            }
+        };
+        drop(timing);
+        Self {
+            files,
+            by,
+            skeletons: sources
+                .iter()
+                .map(|(path, _)| path.clone())
+                .zip(skeletons)
+                .collect(),
+        }
+    }
+}
+
+/// What a snapshot has beside the compilation: see [`Semantic::write_to`].
+struct Header {
+    project: Project,
+    references: usize,
+    reference_stamps: Vec<(PathBuf, Stamp)>,
+    source_stamps: HashMap<PathBuf, Stamp>,
+    trees: HashMap<PathBuf, usize>,
+    paths: HashMap<usize, PathBuf>,
+    generated: std::collections::HashSet<PathBuf>,
+    generated_by: Vec<String>,
+    skeletons: HashMap<PathBuf, Arc<str>>,
+}
+
+impl Header {
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        let project = read_project(input)?;
+        let references = usize::try_from(input.u64()?).ok()?;
+        let reference_stamps = input.seq(|input| {
+            let path = PathBuf::from(input.string()?);
+            let length = input.u64()?;
+            let modified = input.u128()?;
+            Some((path, Stamp { length, modified }))
+        })?;
+        let source_stamps: HashMap<PathBuf, Stamp> = input
+            .seq(|input| {
+                let path = PathBuf::from(input.string()?);
+                let length = input.u64()?;
+                let modified = input.u128()?;
+                Some((path, Stamp { length, modified }))
+            })?
+            .into_iter()
+            .collect();
+        let listed = input.seq(|input| {
+            let tree = usize::try_from(input.u64()?).ok()?;
+            Some((tree, PathBuf::from(input.string()?)))
+        })?;
+        let generated = input
+            .seq(|input| input.string().map(PathBuf::from))?
+            .into_iter()
+            .collect();
+        let generated_by = input.seq(Reader::string)?;
+        let skeletons = input
+            .seq(|input| {
+                let path = PathBuf::from(input.string()?);
+                Some((path, Arc::from(input.string()?)))
+            })?
+            .into_iter()
+            .collect();
+        if !input.is_done() {
+            return None;
+        }
+        let mut trees: HashMap<PathBuf, usize> = HashMap::with_capacity(listed.len());
+        let mut paths: HashMap<usize, PathBuf> = HashMap::with_capacity(listed.len());
+        for (tree, path) in listed {
+            trees.insert(path.clone(), tree);
+            paths.insert(tree, path);
+        }
+        Some(Self {
+            project,
+            references,
+            reference_stamps,
+            source_stamps,
+            trees,
+            paths,
+            generated,
+            generated_by,
+            skeletons,
+        })
+    }
+}
+
+/// Each reference with the length and modification time it has now.
+fn stamped(references: &[(PathBuf, Arc<[u8]>)]) -> Vec<(PathBuf, Stamp)> {
+    references
+        .iter()
+        .map(|(path, _)| (path.clone(), Stamp::of(path)))
+        .collect()
 }
 
 /// How many bound bodies are kept before the cache starts over. A body is
@@ -302,6 +487,214 @@ impl Semantic {
         )
     }
 
+    /// Compiles files that are parsed a few at a time, none of whose trees is
+    /// kept. Over `previous`, compiled as the same project against the same
+    /// assemblies, only the files that differ are parsed.
+    fn stream(
+        input: Files<'_>,
+        previous: Option<&Self>,
+        generated: std::collections::HashSet<PathBuf>,
+        generated_by: Vec<String>,
+        skeletons: HashMap<PathBuf, Arc<str>>,
+    ) -> Self {
+        let Files {
+            project,
+            sources,
+            owners,
+            options,
+            references,
+            reference_stamps,
+        } = input;
+        let befriending = rustlyn_semantics::timing::phase("source friends");
+        let friends = if project.assemblies.is_empty() {
+            Vec::new()
+        } else {
+            source_friends(&project, &sources, &owners)
+        };
+        drop(befriending);
+        let implied = usize::from(!project.generated.is_empty());
+        let quick = previous
+            .and_then(|previous| previous.edited_to(&sources, &owners, &options, implied == 1));
+        // Which tree each of `sources` is.
+        let (source_paths, mut compilation, places, edited) = match quick {
+            Some((compilation, places, edited)) => (
+                sources
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect::<Vec<_>>(),
+                compilation,
+                places,
+                Some(edited),
+            ),
+            None => {
+                let files = sources.len();
+                let mut source_paths = Vec::with_capacity(files);
+                let mut paired: Vec<(SourceText, Arc<ParseOptions>)> =
+                    Vec::with_capacity(files + implied);
+                for ((path, text), &owner) in sources.into_iter().zip(&owners) {
+                    let name = path.to_string_lossy().into_owned();
+                    source_paths.push(path);
+                    paired.push((SourceText::new(name, text), options[&owner].clone()));
+                }
+                if implied == 1 {
+                    paired.push((
+                        SourceText::new("<generated>", project.generated.as_str()),
+                        Arc::new(project.parse_options(u16::MAX)),
+                    ));
+                }
+                let images: Vec<&[u8]> = references.iter().map(|(_, bytes)| &bytes[..]).collect();
+                let names: Vec<&str> = project.assemblies.iter().map(String::as_str).collect();
+                let compilation =
+                    Compilation::parse_with_options_and_references_as_any(paired, &images, &names);
+                let offset = compilation.trees().len() - files - implied;
+                (
+                    source_paths,
+                    compilation,
+                    (offset..offset + files).collect::<Vec<_>>(),
+                    None,
+                )
+            }
+        };
+        let settling = rustlyn_semantics::timing::phase("settle assemblies");
+        if !project.assemblies.is_empty() {
+            let mut by_tree = vec![u16::MAX; compilation.trees().len()];
+            for (&place, &owner) in places.iter().zip(&owners) {
+                by_tree[place] = owner;
+            }
+            compilation.set_tree_assemblies(by_tree);
+            compilation.set_assembly_references(project.assembly_references.clone());
+            compilation.set_metadata_references(project.assembly_metadata.clone());
+            compilation.set_assembly_nullable(project.assembly_nullable.clone());
+            compilation.set_source_friends(friends);
+            let mut shared: HashMap<&Path, Vec<u16>> = HashMap::new();
+            for (path, owner) in &project.shared_files {
+                shared.entry(path.as_path()).or_default().push(*owner);
+            }
+            let also: HashMap<usize, Vec<u16>> = source_paths
+                .iter()
+                .zip(&places)
+                .filter_map(|(path, &place)| Some((place, shared.get(path.as_path())?.clone())))
+                .collect();
+            compilation.set_tree_assemblies_also(also);
+        }
+        let mut tree_of = HashMap::with_capacity(source_paths.len());
+        let mut paths = HashMap::with_capacity(source_paths.len());
+        for (path, place) in source_paths.into_iter().zip(places) {
+            tree_of.insert(path.clone(), place);
+            paths.insert(place, path);
+        }
+        drop(settling);
+        let assemblies = references
+            .iter()
+            .filter_map(|(path, _)| {
+                let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+                Some((stem, path.clone()))
+            })
+            .collect();
+        Self {
+            compilation,
+            project,
+            trees: tree_of,
+            paths,
+            assemblies,
+            references: references.len(),
+            reference_stamps,
+            source_stamps: HashMap::new(),
+            bodies: Mutex::new(HashMap::new()),
+            completion_index: std::sync::OnceLock::new(),
+            implicit: Mutex::new(HashMap::new()),
+            reaching: Mutex::new(HashMap::new()),
+            member_types: std::sync::OnceLock::new(),
+            failing: failability::Shared::default(),
+            generated,
+            generated_by,
+            skeletons,
+            edited,
+        }
+    }
+
+    /// This compilation with its files as `sources` are, parsing only those
+    /// that differ, which tree each of them is, and how many differ. `None`
+    /// where all of it has to be compiled.
+    fn edited_to(
+        &self,
+        sources: &[(PathBuf, String)],
+        owners: &[u16],
+        options: &HashMap<u16, Arc<ParseOptions>>,
+        implied: bool,
+    ) -> Option<(Compilation, Vec<usize>, usize)> {
+        /// More than these, and all of them are parsed as fast.
+        const MOST_EDITED: usize = 400;
+
+        let comparing = rustlyn_semantics::timing::phase("find edits");
+        let earlier = self.compilation.trees();
+        let known: Vec<Option<usize>> = sources
+            .iter()
+            .map(|(path, _)| self.trees.get(path).copied())
+            .collect();
+        let differs = |index: &usize| {
+            known[*index].is_none_or(|tree| {
+                earlier
+                    .source(tree)
+                    .is_none_or(|source| source.text() != sources[*index].1)
+            })
+        };
+        let differing: Vec<usize> = (0..sources.len()).filter(differs).collect();
+        let kept: std::collections::HashSet<usize> = known.iter().flatten().copied().collect();
+        let mut gone: Vec<usize> = self
+            .paths
+            .keys()
+            .copied()
+            .filter(|tree| !kept.contains(tree))
+            .collect();
+        gone.sort_unstable();
+        if differing.len() + gone.len() > MOST_EDITED || differing.is_empty() && gone.is_empty() {
+            return None;
+        }
+        let edited = differing.len() + gone.len();
+        let parsed = parallel(differing.len(), |at| {
+            let (path, text) = &sources[differing[at]];
+            parse_with(
+                SourceText::new(path.to_string_lossy(), text.as_str()),
+                &options[&owners[differing[at]]],
+            )
+        });
+        drop(comparing);
+        let same_files = gone.is_empty() && differing.iter().all(|&index| known[index].is_some());
+        let places = |added: &[usize]| -> Vec<usize> {
+            let mut added = added.iter();
+            known
+                .iter()
+                .map(|tree| tree.or_else(|| added.next().copied()))
+                .collect::<Option<_>>()
+                .expect("a place for each file")
+        };
+        // A save inside bodies declares nothing new.
+        if same_files {
+            let replaced = differing.iter().zip(&parsed);
+            let replaced = replaced
+                .filter_map(|(&index, tree)| Some((known[index]?, tree.clone())))
+                .collect();
+            if let Some(compilation) = self.compilation.with_trees_replaced(replaced) {
+                return Some((compilation, places(&[]), edited));
+            }
+        } else if implied {
+            // The source every file sees stays the last.
+            return None;
+        }
+        let edits = differing
+            .iter()
+            .zip(parsed)
+            .map(|(&index, tree)| match known[index] {
+                Some(at) => FileEdit::Replaced(at, tree),
+                None => FileEdit::Added(tree),
+            })
+            .chain(gone.into_iter().map(FileEdit::Removed))
+            .collect();
+        let (compilation, added) = self.compilation.with_files_edited(edits)?;
+        Some((compilation, places(&added), edited))
+    }
+
     /// The same, with what `generation`'s generators write for the sources
     /// compiled with them (see [`crate::generators`]).
     #[must_use]
@@ -314,10 +707,12 @@ impl Semantic {
     ) -> Self {
         // Each file is parsed as the version of C# its project is written in:
         // `field` is a name to a Unity script and a keyword to C# 14.
+        let owning = rustlyn_semantics::timing::phase("owners");
         let mut owners = {
             let paths: Vec<&Path> = sources.iter().map(|(path, _)| path.as_path()).collect();
             project.owners_of(&paths)
         };
+        drop(owning);
         let mut options: HashMap<u16, Arc<ParseOptions>> = owners
             .iter()
             .map(|&owner| (owner, Arc::new(project.parse_options(owner))))
@@ -327,147 +722,39 @@ impl Semantic {
         // is small, but everything in it is real.
         let has_core = references.iter().any(|(path, _)| is_core_library(path));
 
-        // Fast streaming path when no custom source generators need parsed
-        // syntax trees up front: either patch only edited files into `previous`
-        // or stream all files through `ParseQueue`'s bounded window without
-        // ever materializing thousands of syntax trees in memory at once.
-        if generation.generators.is_empty() && has_core {
-            let generated = std::collections::HashSet::new();
-            let generated_by = Vec::new();
-            let files = sources.len();
-            let friends = if project.assemblies.is_empty() {
-                Vec::new()
-            } else {
-                source_friends(&project, &sources, &owners)
-            };
-            let quick = previous.and_then(|previous| {
-                let reference_stamps: Vec<(PathBuf, Stamp)> = references
-                    .iter()
-                    .map(|(path, _)| (path.clone(), Stamp::of(path)))
-                    .collect();
-                if previous.project != project
-                    || previous.generated_by != generated_by
-                    || previous.references != references.len()
-                    || previous.reference_stamps != reference_stamps
-                    || previous.paths.len() != files
-                {
-                    return None;
-                }
-                let earlier = previous.compilation.trees();
-                let offset = earlier.len() - files - usize::from(!project.generated.is_empty());
-                let mut edited = Vec::new();
-                for (index, (path, text)) in sources.iter().enumerate() {
-                    if previous.paths.get(&(offset + index)) != Some(path) {
-                        return None;
-                    }
-                    if earlier.source(offset + index)?.text() != text.as_str() {
-                        let tree = parse_with(
-                            SourceText::new(path.to_string_lossy(), text.as_str()),
-                            &options[&owners[index]],
-                        );
-                        edited.push((offset + index, tree));
-                    }
-                }
-                previous.compilation.with_trees_replaced(edited)
+        // The files are parsed a few at a time and let go, unless a generator
+        // has to see the trees of all of them at once.
+        if has_core && !generation.generators.read_bodies() {
+            let references_now = stamped(references);
+            let previous = previous.filter(|previous| {
+                previous.project == project
+                    && previous.references == references.len()
+                    && previous.reference_stamps == references_now
             });
-            let (source_paths, mut compilation) = match quick {
-                Some(compilation) => (
-                    sources
-                        .into_iter()
-                        .map(|(path, _)| path)
-                        .collect::<Vec<_>>(),
-                    compilation,
-                ),
-                None => {
-                    let mut source_paths = Vec::with_capacity(sources.len());
-                    let mut paired: Vec<(SourceText, Arc<ParseOptions>)> = Vec::with_capacity(
-                        sources.len() + usize::from(!project.generated.is_empty()),
-                    );
-                    for ((path, text), &owner) in sources.into_iter().zip(&owners) {
-                        let name = path.to_string_lossy().into_owned();
-                        source_paths.push(path);
-                        paired.push((SourceText::new(name, text), options[&owner].clone()));
-                    }
-                    if !project.generated.is_empty() {
-                        paired.push((
-                            SourceText::new("<generated>", project.generated.as_str()),
-                            Arc::new(project.parse_options(u16::MAX)),
-                        ));
-                    }
-                    let images: Vec<&[u8]> =
-                        references.iter().map(|(_, bytes)| &bytes[..]).collect();
-                    let names: Vec<&str> = project.assemblies.iter().map(String::as_str).collect();
-                    let compilation = Compilation::parse_with_options_and_references_as_any(
-                        paired, &images, &names,
-                    );
-                    (source_paths, compilation)
-                }
-            };
-            let offset =
-                compilation.trees().len() - files - usize::from(!project.generated.is_empty());
-            if !project.assemblies.is_empty() {
-                let mut by_tree = vec![u16::MAX; compilation.trees().len()];
-                for (index, owner) in owners.iter().enumerate() {
-                    by_tree[offset + index] = *owner;
-                }
-                compilation.set_tree_assemblies(by_tree);
-                compilation.set_assembly_references(project.assembly_references.clone());
-                compilation.set_metadata_references(project.assembly_metadata.clone());
-                compilation.set_assembly_nullable(project.assembly_nullable.clone());
-                compilation.set_source_friends(friends);
-                let shared: HashMap<&Path, Vec<u16>> = project.shared_files.iter().fold(
-                    HashMap::new(),
-                    |mut shared, (path, owner)| {
-                        shared
-                            .entry(path.as_path())
-                            .or_insert_with(Vec::new)
-                            .push(*owner);
-                        shared
-                    },
-                );
-                let also: HashMap<usize, Vec<u16>> = source_paths
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, path)| {
-                        Some((offset + index, shared.get(path.as_path())?.clone()))
-                    })
-                    .collect();
-                compilation.set_tree_assemblies_also(also);
+            let made = Generated::over(&project, &sources, &owners, &options, previous, generation);
+            let mut generated = std::collections::HashSet::new();
+            for (path, text, owner) in made.files {
+                options
+                    .entry(owner)
+                    .or_insert_with(|| Arc::new(project.parse_options(owner)));
+                generated.insert(path.clone());
+                sources.push((path, text));
+                owners.push(owner);
             }
-            let mut tree_of = HashMap::with_capacity(source_paths.len());
-            let mut paths = HashMap::with_capacity(source_paths.len());
-            for (index, path) in source_paths.into_iter().enumerate() {
-                tree_of.insert(path.clone(), offset + index);
-                paths.insert(offset + index, path);
-            }
-            let assemblies = references
-                .iter()
-                .filter_map(|(path, _)| {
-                    let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
-                    Some((stem, path.clone()))
-                })
-                .collect();
-            return Self {
-                compilation,
-                project,
-                trees: tree_of,
-                paths,
-                assemblies,
-                references: references.len(),
-                reference_stamps: references
-                    .iter()
-                    .map(|(path, _)| (path.clone(), Stamp::of(path)))
-                    .collect(),
-                source_stamps: HashMap::new(),
-                bodies: Mutex::new(HashMap::new()),
-                completion_index: std::sync::OnceLock::new(),
-                implicit: Mutex::new(HashMap::new()),
-                reaching: Mutex::new(HashMap::new()),
-                member_types: std::sync::OnceLock::new(),
-                failing: failability::Shared::default(),
+            return Self::stream(
+                Files {
+                    project,
+                    sources,
+                    owners,
+                    options,
+                    references,
+                    reference_stamps: references_now,
+                },
+                previous.filter(|previous| previous.generated_by == made.by),
                 generated,
-                generated_by,
-            };
+                made.by,
+                made.skeletons,
+            );
         }
 
         let reused = |path: &Path, text: &str| -> Option<SyntaxTree> {
@@ -665,6 +952,8 @@ impl Semantic {
             failing: failability::Shared::default(),
             generated,
             generated_by,
+            skeletons: HashMap::new(),
+            edited: None,
         }
     }
 
@@ -680,6 +969,26 @@ impl Semantic {
         let mut files: Vec<&Path> = self.generated.iter().map(PathBuf::as_path).collect();
         files.sort();
         files
+    }
+
+    /// The files generators wrote, each with its text and the assembly it
+    /// goes into, in the order they are compiled.
+    fn generated_files_with_owners(&self) -> Vec<(PathBuf, String, u16)> {
+        let trees = self.compilation.trees();
+        let mut places: Vec<(usize, &PathBuf)> = self
+            .generated
+            .iter()
+            .filter_map(|path| Some((*self.trees.get(path)?, path)))
+            .collect();
+        places.sort_unstable();
+        places
+            .into_iter()
+            .filter_map(|(tree, path)| {
+                let text = trees.source(tree)?.text().to_owned();
+                let owner = self.compilation.assembly_of_tree(tree).unwrap_or(u16::MAX);
+                Some((path.clone(), text, owner))
+            })
+            .collect()
     }
 
     /// The generators this compilation ran, by
@@ -833,6 +1142,12 @@ impl Semantic {
         generated.sort();
         header.seq(&generated, |out, path| out.str(&path.to_string_lossy()));
         header.seq(&self.generated_by, |out, name| out.str(name));
+        let mut skeletons: Vec<_> = self.skeletons.iter().collect();
+        skeletons.sort_by(|a, b| a.0.cmp(b.0));
+        header.seq(&skeletons, |out, (path, skeleton)| {
+            out.str(&path.to_string_lossy());
+            out.str(skeleton);
+        });
         let header = header.finish();
         out.write_all(&(header.len() as u64).to_le_bytes())?;
         out.write_all(&header)?;
@@ -861,61 +1176,31 @@ impl Semantic {
         let mut header_bytes = vec![0u8; header_len];
         input.read_exact(&mut header_bytes).ok()?;
 
-        let (project, references, reference_stamps, source_stamps, listed, generated, generated_by) = {
-            let mut input = Reader::new(&header_bytes);
-            if input.bytes()? != SNAPSHOT_MAGIC || !read_program_stamp(&mut input)? {
-                return None;
-            }
-            let project = read_project(&mut input)?;
-            let references = usize::try_from(input.u64()?).ok()?;
-            let reference_stamps = input.seq(|input| {
-                let path = PathBuf::from(input.string()?);
-                let length = input.u64()?;
-                let modified = input.u128()?;
-                Some((path, Stamp { length, modified }))
-            })?;
-            let source_stamps: HashMap<PathBuf, Stamp> = input
-                .seq(|input| {
-                    let path = PathBuf::from(input.string()?);
-                    let length = input.u64()?;
-                    let modified = input.u128()?;
-                    Some((path, Stamp { length, modified }))
-                })?
-                .into_iter()
-                .collect();
-            let listed = input.seq(|input| {
-                let tree = usize::try_from(input.u64()?).ok()?;
-                Some((tree, PathBuf::from(input.string()?)))
-            })?;
-            let generated = input
-                .seq(|input| input.string().map(PathBuf::from))?
-                .into_iter()
-                .collect();
-            let generated_by = input.seq(Reader::string)?;
-            if !input.is_done() {
-                return None;
-            }
-            (
-                project,
-                references,
-                reference_stamps,
-                source_stamps,
-                listed,
-                generated,
-                generated_by,
-            )
-        };
+        let mut header = Reader::new(&header_bytes);
+        if header.bytes()? != SNAPSHOT_MAGIC || !read_program_stamp(&mut header)? {
+            return None;
+        }
+        // Beside the compilation: it takes as long as the largest part of it.
+        let (header, compilation) = std::thread::scope(|scope| {
+            let header = scope.spawn(|| Header::read(&mut header));
+            let compilation = Compilation::read_snapshot_from(input, body_limit);
+            (header.join().ok().flatten(), compilation)
+        });
+        let Header {
+            project,
+            references,
+            reference_stamps,
+            source_stamps,
+            trees,
+            paths,
+            generated,
+            generated_by,
+            skeletons,
+        } = header?;
+        let compilation = compilation?;
         drop(header_bytes);
-
-        let compilation = Compilation::read_snapshot_from(input, body_limit)?;
-        let mut trees = HashMap::with_capacity(listed.len());
-        let mut paths = HashMap::with_capacity(listed.len());
-        for (tree, path) in listed {
-            if tree >= compilation.trees().len() {
-                return None;
-            }
-            trees.insert(path.clone(), tree);
-            paths.insert(tree, path);
+        if paths.keys().any(|&tree| tree >= compilation.trees().len()) {
+            return None;
         }
         let assemblies = reference_stamps
             .iter()
@@ -941,6 +1226,8 @@ impl Semantic {
             failing: failability::Shared::default(),
             generated,
             generated_by,
+            skeletons,
+            edited: None,
         })
     }
 
@@ -952,6 +1239,13 @@ impl Semantic {
     #[must_use]
     pub fn files(&self) -> usize {
         self.trees.len()
+    }
+
+    /// How many files were taken in anew to make this compilation of the one
+    /// before it; `None` where all of them were, or it was read from disk.
+    #[must_use]
+    pub const fn edited_files(&self) -> Option<usize> {
+        self.edited
     }
 
     #[must_use]
@@ -3005,7 +3299,7 @@ struct Through<'a> {
 }
 
 /// What a snapshot starts with.
-const SNAPSHOT_MAGIC: &[u8] = b"rustlyn-semantic-5";
+const SNAPSHOT_MAGIC: &[u8] = b"rustlyn-semantic-6";
 
 /// A file's length and modification time: enough to say it is the file it
 /// was, without reading it.
@@ -3060,6 +3354,7 @@ fn write_project(out: &mut Writer, project: &Project) {
         out.seq(list, |out, path| out.str(&path.to_string_lossy()));
     };
     paths(out, &project.roots);
+    paths(out, &project.intermediates);
     paths(out, &project.files);
     out.u8(u8::from(project.everything));
     paths(out, &project.references);
@@ -3110,6 +3405,7 @@ fn read_project(input: &mut Reader<'_>) -> Option<Project> {
     let projects = usize::try_from(input.u64()?).ok()?;
     let paths = |input: &mut Reader<'_>| input.seq(|input| input.string().map(PathBuf::from));
     let roots = paths(input)?;
+    let intermediates = paths(input)?;
     let files = paths(input)?;
     let everything = input.u8()? != 0;
     let references = paths(input)?;
@@ -3147,6 +3443,7 @@ fn read_project(input: &mut Reader<'_>) -> Option<Project> {
         kind,
         projects,
         roots,
+        intermediates,
         files,
         everything,
         references,
@@ -3752,6 +4049,7 @@ mod tests {
             kind: ProjectKind::Folder,
             projects: 0,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -3775,6 +4073,154 @@ mod tests {
             .map(|(name, text)| (PathBuf::from(format!("/p/{name}")), (*text).to_string()))
             .collect();
         Some(Semantic::build(project, sources, &references, None))
+    }
+
+    /// Writes a field for each `partial class` marked `[Stash]`, named after
+    /// it, and counts how often it is asked.
+    struct Stashes(Arc<AtomicUsize>);
+
+    impl crate::generators::SourceGenerator for Stashes {
+        fn name(&self) -> &str {
+            "Stashes"
+        }
+
+        fn reads_bodies(&self) -> bool {
+            false
+        }
+
+        fn generate(
+            &self,
+            input: &crate::generators::GeneratorInput<'_>,
+        ) -> Vec<crate::generators::GeneratedSource> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let mut out = Vec::new();
+            for file in input.files() {
+                let text = file.tree.source().text();
+                assert!(!text.contains("return"), "bodies are not shown: {text}");
+                for part in text.split("[Stash] partial class ").skip(1) {
+                    let name = part.split([' ', '{', ':']).next().unwrap_or_default();
+                    out.push(crate::generators::GeneratedSource {
+                        assembly: file.assembly,
+                        hint: format!("{name}.g.cs"),
+                        text: format!(
+                            "namespace N {{ partial class {name} {{ int _{name}Stash; }} }}"
+                        ),
+                    });
+                }
+            }
+            out
+        }
+    }
+
+    /// A compilation made of the last one by taking in the files that
+    /// differ — from memory, or read back from disk — is what compiling all
+    /// of them gives, generated files and all; and generators run again only
+    /// where a file declares something else than it did.
+    #[test]
+    fn an_edited_project_is_what_it_is_compiled_whole() {
+        let references: Vec<(PathBuf, Arc<[u8]>)> = crate::project::framework_references(None)
+            .into_iter()
+            .filter_map(|path| Some((path.clone(), Arc::from(std::fs::read(&path).ok()?))))
+            .collect();
+        let Some(model) = compile(&[], false).filter(|_| !references.is_empty()) else {
+            return;
+        };
+        let project = Project {
+            assemblies: vec!["Game".into(), "Tools".into()],
+            owned_folders: vec![
+                (PathBuf::from("/p/Game"), 0),
+                (PathBuf::from("/p/Tools"), 1),
+            ],
+            assembly_references: vec![Vec::new(), vec![0]],
+            assembly_symbols: vec![vec!["GAME".into()], Vec::new()],
+            language_versions: vec!["9.0".into(), "9.0".into()],
+            ..model.project().clone()
+        };
+        let asked = Arc::new(AtomicUsize::new(0));
+        let generation = crate::generators::Generation {
+            generators: crate::generators::Generators::none().with(Stashes(asked.clone())),
+            output: PathBuf::from("/p/obj/generated"),
+            skip: std::collections::HashSet::new(),
+        };
+        let build = |files: &[(&str, &str)], previous: Option<&Semantic>| {
+            let sources = files
+                .iter()
+                .map(|(name, text)| (PathBuf::from(format!("/p/{name}")), (*text).to_string()))
+                .collect();
+            Semantic::build_with(project.clone(), sources, &references, previous, &generation)
+        };
+        let described = |semantic: &Semantic| -> Vec<String> {
+            let mut paths: Vec<_> = semantic.paths();
+            paths.sort();
+            paths
+                .iter()
+                .map(|path| {
+                    let found = crate::deep(|| semantic.diagnostics(path, None));
+                    let found: Vec<String> = found
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|found| format!("{:?} {}", found.span(), found.message()))
+                        .collect();
+                    let generated = semantic.is_generated(path);
+                    format!("{path:?} {generated} {:?} {found:?}", semantic.text(path))
+                })
+                .collect()
+        };
+
+        const UNIT: &str = "namespace N {\n[Stash] partial class Unit { public int Hp; \
+            int Twice() { return _UnitStash * 2; } }\n}";
+        const USER: &str = "class User { int F(N.Unit unit) { return unit.Hp; } }";
+        let long = UNIT.replace("int Hp", "long Hp");
+        let bare = UNIT.replace("[Stash] ", "");
+        let enemy = "#if GAME\nnamespace N { [Stash] partial class Enemy { Gone _gone; } }\n#endif";
+        let first = [("Game/Unit.cs", UNIT), ("Tools/User.cs", USER)];
+        let body = USER.replace("unit.Hp", "unit.Mp");
+        // What is edited, how often that has the generators run, and whether
+        // it takes compiling all of it.
+        type Texts<'a> = Vec<(&'a str, &'a str)>;
+        let edits: [(&str, usize, bool, Texts<'_>); 6] = [
+            ("a body", 0, false, vec![first[0], ("Tools/User.cs", &body)]),
+            ("a field", 1, false, vec![("Game/Unit.cs", &long), first[1]]),
+            (
+                "no stash",
+                1,
+                false,
+                vec![("Game/Unit.cs", &bare), first[1]],
+            ),
+            (
+                "a file more",
+                1,
+                false,
+                vec![first[0], ("Game/Enemy.cs", enemy), first[1]],
+            ),
+            ("a file less", 1, false, vec![first[1]]),
+            (
+                "a record",
+                1,
+                true,
+                vec![first[0], ("Tools/User.cs", "record User(N.Unit unit);")],
+            ),
+        ];
+        let whole = build(&first, None);
+        assert_eq!(whole.edited_files(), None);
+        assert_eq!(whole.generated_files().len(), 1);
+        let mut bytes = Vec::new();
+        whole.write_to(&mut bytes).expect("written");
+        let read = Semantic::read_from(&mut std::io::Cursor::new(&bytes), bytes.len())
+            .expect("reads back");
+        for (what, runs, takes_all, files) in edits {
+            let expected = described(&build(&files, None));
+            for (from, previous) in [("memory", &whole), ("disk", &read)] {
+                let before = asked.load(Ordering::Relaxed);
+                let made = build(&files, Some(previous));
+                let ran = asked.load(Ordering::Relaxed) - before;
+                assert_eq!(ran, runs, "{what}, from {from}");
+                assert_eq!(described(&made), expected, "{what}, from {from}");
+                assert_eq!(made.edited_files().is_none(), takes_all, "{what}");
+                let back = build(&first, Some(&made));
+                assert_eq!(described(&back), described(&whole), "{what}, and back");
+            }
+        }
     }
 
     /// One compilation of several projects is still several projects: what
@@ -3801,6 +4247,7 @@ mod tests {
             kind: ProjectKind::Msbuild,
             projects: 3,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -3873,6 +4320,7 @@ mod tests {
                 kind: ProjectKind::Msbuild,
                 projects: 2,
                 roots: Vec::new(),
+                intermediates: Vec::new(),
                 files: Vec::new(),
                 everything: true,
                 references: Vec::new(),
@@ -3938,6 +4386,7 @@ mod tests {
                 kind: ProjectKind::Msbuild,
                 projects: 1,
                 roots: Vec::new(),
+                intermediates: Vec::new(),
                 files: Vec::new(),
                 everything: true,
                 references: Vec::new(),
@@ -4013,6 +4462,7 @@ mod tests {
                 kind: ProjectKind::Msbuild,
                 projects: 2,
                 roots: Vec::new(),
+                intermediates: Vec::new(),
                 files: Vec::new(),
                 everything: true,
                 references: Vec::new(),
@@ -4077,6 +4527,7 @@ mod tests {
                 kind: ProjectKind::Msbuild,
                 projects: 1,
                 roots: Vec::new(),
+                intermediates: Vec::new(),
                 files: Vec::new(),
                 everything: true,
                 references: Vec::new(),
@@ -4125,6 +4576,7 @@ mod tests {
             kind: ProjectKind::Msbuild,
             projects: 2,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -4673,6 +5125,7 @@ mod tests {
             kind: ProjectKind::Msbuild,
             projects: 2,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -4776,6 +5229,7 @@ mod tests {
                 kind: ProjectKind::Folder,
                 projects: 0,
                 roots: Vec::new(),
+                intermediates: Vec::new(),
                 files: Vec::new(),
                 everything: true,
                 references: Vec::new(),
@@ -4843,6 +5297,7 @@ mod tests {
             kind: ProjectKind::Msbuild,
             projects: 2,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -4950,6 +5405,7 @@ mod tests {
             kind: ProjectKind::Unity,
             projects: 3,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -5028,6 +5484,7 @@ mod tests {
             kind: ProjectKind::Folder,
             projects: 0,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),

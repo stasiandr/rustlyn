@@ -1817,6 +1817,7 @@ mod tests {
             kind: crate::project::ProjectKind::Unity,
             projects: 3,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),

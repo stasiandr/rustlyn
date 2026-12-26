@@ -14,6 +14,11 @@
 //! symbol. What is not kept at all is the diagnostics, which an editor does
 //! not ask a compilation read from disk for; a build compiles afresh.
 //!
+//! It is written in sections, each a part of one of these tables with its
+//! length before it, and reading hands them out to every core: a large
+//! project's is hundreds of megabytes, which one thread takes seconds to turn
+//! back into tables, and whoever opened the project waits for it.
+//!
 //! The format is private to one build: it is read only by the code that
 //! wrote it, so it carries a version and nothing is done to keep old
 //! versions readable. A snapshot that does not read is simply not used.
@@ -21,26 +26,28 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use rustlyn_syntax::ParseOptions;
+use rustlyn_syntax::{LanguageVersion, ParseOptions};
 use rustlyn_text::{SourceText, TextSpan};
 
+use crate::arena::{Arena, CHUNK};
 use crate::bound::{ConstantValue, SpecialConstant};
 use crate::compilation::Compilation;
 use crate::corlib::SpecialType;
+use crate::declarations::{Declarations, DeclaringNodes};
 use crate::fxhash::FxHashMap;
 use crate::metadata::{ComDefault, Loaded, Reference};
 use crate::obsolete::Notice;
 use crate::source_table::SourceTable;
 use crate::symbol::{
     Accessibility, CallerInfo, Detail, Event, Field, Local, Location, Method, MethodKind,
-    Modifiers, NamedType, Parameter, Property, RefKind, Symbol, SymbolId, SymbolKind, Symbols,
-    SynthesizedType, TypeKind, TypeParameter, TypeSyntaxRef, Variance,
+    Modifiers, NamedType, Names, Parameter, Property, RefKind, Symbol, SymbolId, SymbolKind,
+    Symbols, SynthesizedType, TypeKind, TypeParameter, TypeSyntaxRef, Variance,
 };
 use crate::trees::Trees;
 use crate::types::{TupleElement, Type};
 
 /// Changes whenever the layout below does.
-const FORMAT: u32 = 31;
+const FORMAT: u32 = 33;
 const MAGIC: &[u8; 8] = b"RLNCOMP\0";
 
 impl Compilation {
@@ -52,76 +59,120 @@ impl Compilation {
         bytes
     }
 
-    /// Streams the compilation snapshot directly to `out` using a fixed 1 MiB
-    /// buffer so large projects never materialize a full snapshot in memory.
+    /// Writes the snapshot to `out` a section at a time, so that a large
+    /// project's is never in memory whole.
     ///
     /// # Errors
     ///
     /// Returns any I/O error from `out`.
     pub fn write_snapshot_to<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<()> {
-        let mut out = Writer::new(out);
-        out.write_slice(MAGIC);
-        out.u32(FORMAT);
+        out.write_all(MAGIC)?;
+        out.write_all(&FORMAT.to_le_bytes())?;
+        let mut section = |kind: u8, fill: &mut dyn FnMut(&mut Writer)| -> std::io::Result<()> {
+            let mut writer = Writer::new();
+            fill(&mut writer);
+            let bytes = writer.finish();
+            out.write_all(&[kind])?;
+            out.write_all(&(bytes.len() as u64).to_le_bytes())?;
+            out.write_all(&bytes)
+        };
 
-        // The files, with the preprocessor symbols each was parsed under.
+        // What takes longest to read comes first.
+        section(LOADED, &mut |out| write_loaded(out, &self.loaded))?;
+        section(TABLES, &mut |out| self.write_tables(out))?;
+
+        // The files, with the preprocessor symbols and the version of the
+        // language each was parsed under.
         let trees = self.trees();
-        let mut option_sets: Vec<&[String]> = Vec::new();
-        let mut option_map: HashMap<&[String], usize> = HashMap::new();
+        let mut option_sets: Vec<(&[String], LanguageVersion)> = Vec::new();
+        let mut option_map: HashMap<(&[String], LanguageVersion), usize> = HashMap::new();
         let mut option_index: Vec<usize> = Vec::with_capacity(trees.len());
         for index in 0..trees.len() {
-            let defined = trees.defined(index);
-            let at = *option_map.entry(defined).or_insert_with(|| {
+            let version = trees.language_version(index).unwrap_or_default();
+            let set = (trees.defined(index), version);
+            let at = *option_map.entry(set).or_insert_with(|| {
                 let next = option_sets.len();
-                option_sets.push(defined);
+                option_sets.push(set);
                 next
             });
             option_index.push(at);
         }
-        out.usize(option_sets.len());
-        for set in &option_sets {
-            out.strings(set);
+        for (at, files) in option_index.chunks(FILES).enumerate() {
+            section(TREES, &mut |out| {
+                out.usize(files.len());
+                for (index, options) in files.iter().enumerate() {
+                    let source = trees
+                        .source(at * FILES + index)
+                        .expect("every tree has a source");
+                    out.str(source.name());
+                    out.str(source.text());
+                    out.usize(*options);
+                }
+            })?;
         }
-        out.usize(trees.len());
-        for (index, options) in option_index.iter().enumerate() {
-            let source = trees.source(index).expect("every tree has a source");
-            out.str(source.name());
-            out.str(source.text());
-            out.usize(*options);
-        }
-        out.usize(self.corlib_trees);
-        out.usizes(&self.global_using_trees);
 
         // The symbols, and the name index exactly as it was built: its order
         // is the order lookups return overloads in.
         let symbols = &self.symbols;
-        out.usize(symbols.symbols.len());
-        for symbol in &symbols.symbols {
-            write_symbol(&mut out, symbol);
+        for start in (0..symbols.len()).step_by(SYMBOLS) {
+            let end = symbols.len().min(start + SYMBOLS);
+            section(ARENA, &mut |out| {
+                out.usize(start);
+                out.usize(end - start);
+                for symbol in symbols.symbols.range(start..end) {
+                    write_symbol(out, symbol);
+                }
+            })?;
         }
         let mut containers: Vec<_> = symbols.index.iter().collect();
         containers.sort_by_key(|(container, _)| container.0);
-        out.usize(containers.len());
-        for (container, names) in containers {
-            out.id(*container);
-            let mut names: Vec<_> = names.iter().collect();
-            names.sort_by(|a, b| a.0.cmp(b.0));
-            out.usize(names.len());
-            for (name, ids) in names {
-                out.str(name);
-                out.ids(ids);
-            }
+        for containers in containers.chunks(CONTAINERS) {
+            section(NAMES, &mut |out| {
+                out.usize(containers.len());
+                for (container, names) in containers {
+                    out.id(**container);
+                    let mut names: Vec<_> = names.iter().collect();
+                    names.sort_by(|a, b| a.0.cmp(b.0));
+                    out.usize(names.len());
+                    for (name, ids) in names {
+                        out.str(name);
+                        out.ids(ids);
+                    }
+                }
+            })?;
         }
+        for files in self.declarations.files().chunks(FILES) {
+            section(DECLARATIONS, &mut |out| {
+                out.usize(files.len());
+                for nodes in files {
+                    out.usize(nodes.len());
+                    for (span, symbol) in nodes.iter() {
+                        out.span(*span);
+                        out.id(*symbol);
+                    }
+                }
+            })?;
+        }
+
+        section(HEAD, &mut |out| {
+            out.usize(option_sets.len());
+            for (defined, version) in &option_sets {
+                out.strings(defined);
+                out.str(&version.to_string());
+            }
+            out.usize(trees.len());
+            out.usize(symbols.len());
+            self.write_head(out);
+        })
+    }
+
+    /// What is one of a kind, or small.
+    fn write_head(&self, out: &mut Writer) {
+        out.usize(self.corlib_trees);
+        out.usizes(&self.global_using_trees);
         out.id(self.global);
         out.usize(self.metadata_floor);
-
-        let mut declarations: Vec<_> = self.declarations.iter().collect();
-        declarations.sort_by_key(|((tree, span), _)| (*tree, span.start(), span.length()));
-        out.usize(declarations.len());
-        for ((tree, span), symbol) in declarations {
-            out.usize(*tree);
-            out.span(*span);
-            out.id(*symbol);
-        }
+        out.usize(self.metadata_end);
         let mut anonymous: Vec<_> = self.anonymous_types.iter().collect();
         anonymous.sort_by_key(|(_, symbol)| symbol.0);
         out.usize(anonymous.len());
@@ -129,8 +180,6 @@ impl Compilation {
             out.strings(names);
             out.id(*symbol);
         }
-
-        write_loaded(&mut out, &self.loaded);
         out.usize(self.tree_assemblies.len());
         for assembly in &self.tree_assemblies {
             out.u32(u32::from(*assembly));
@@ -162,6 +211,10 @@ impl Compilation {
                 out.u32(u32::from(*assembly));
             }
         }
+    }
+
+    /// What was worked out of the declarations and is kept.
+    fn write_tables(&self, out: &mut Writer) {
         out.table(crate::obsolete::declared_notices(self), Writer::notice);
         out.table(
             crate::priority::declared_priorities(self),
@@ -174,7 +227,6 @@ impl Compilation {
             out.id(*base);
             out.ids(derived);
         }
-        out.finish()
     }
 
     /// A compilation read back from [`Compilation::write_snapshot`], or
@@ -185,109 +237,83 @@ impl Compilation {
         Self::read_snapshot_from(&mut cursor, bytes.len())
     }
 
-    /// Streams a compilation snapshot from `input` using a fixed 1 MiB buffer,
-    /// avoiding holding the entire serialized file in memory alongside the
-    /// reconstructed compilation.
+    /// Reads a snapshot from `input`, `limit` bytes long: its sections one
+    /// after another, and what is in them side by side.
     #[must_use]
     pub fn read_snapshot_from<R: std::io::Read>(input: &mut R, limit: usize) -> Option<Self> {
-        let mut input = Reader::new(input, limit);
-        let mut magic = [0u8; MAGIC.len()];
-        input.read_exact_into(&mut magic)?;
-        if &magic != MAGIC || input.u32()? != FORMAT {
+        let mut magic = [0u8; MAGIC.len() + 4];
+        input.read_exact(&mut magic).ok()?;
+        let limit = limit.checked_sub(magic.len())?;
+        if magic[..MAGIC.len()] != *MAGIC || magic[MAGIC.len()..] != FORMAT.to_le_bytes() {
             return None;
         }
+        let reading = crate::timing::phase("snapshot: read sections");
+        let sections = read_sections(input, limit)?;
+        drop(reading);
 
-        let option_sets: Vec<Arc<ParseOptions>> = (0..input.usize()?)
-            .map(|_| Some(Arc::new(ParseOptions::with_symbols(input.strings()?))))
-            .collect::<Option<_>>()?;
-        let tree_count = input.usize()?;
-        let mut sources = Vec::with_capacity(tree_count);
-        for _ in 0..tree_count {
-            let name = input.string()?;
-            let text = input.string()?;
-            let options = option_sets.get(input.usize()?)?.clone();
-            sources.push((SourceText::new(name, text), options));
-        }
-        let corlib_trees = input.usize()?;
-        let global_using_trees = input.usizes()?;
-
-        let symbol_count = input.usize()?;
-        let mut list = Vec::with_capacity(symbol_count);
-        for id in 0..symbol_count {
-            let mut symbol = read_symbol(&mut input)?;
-            symbol.id = SymbolId(u32::try_from(id).ok()?);
-            list.push(symbol);
-        }
-        let container_count = input.usize()?;
-        let mut index: FxHashMap<SymbolId, FxHashMap<String, Vec<SymbolId>>> =
-            FxHashMap::with_capacity_and_hasher(container_count, Default::default());
-        for _ in 0..container_count {
-            let container = input.id()?;
-            let name_count = input.usize()?;
-            let mut names = FxHashMap::with_capacity_and_hasher(name_count, Default::default());
-            for _ in 0..name_count {
-                let name = input.string()?;
-                names.insert(name, input.ids()?);
+        let assembling = crate::timing::phase("snapshot: put together");
+        let (mut head, mut loaded, mut tables) = (None, None, None);
+        let mut files = Vec::new();
+        let mut arena = Vec::new();
+        let mut index: FxHashMap<SymbolId, Arc<Names>> = FxHashMap::default();
+        let mut declared = Vec::new();
+        for section in sections {
+            match section {
+                Section::Head(read) => head = Some(read),
+                Section::Loaded(read) => loaded = Some(read),
+                Section::Tables(read) => tables = Some(read),
+                Section::Trees(read) => files.extend(read),
+                Section::Arena(start, read) => {
+                    if start != arena.len() * CHUNK {
+                        return None;
+                    }
+                    arena.extend(read);
+                }
+                Section::Names(read) => index.extend(read),
+                Section::Declarations(read) => declared.extend(read),
             }
-            index.insert(container, names);
         }
-        let symbols = Symbols::from_parts(list, index);
-        let global = input.id()?;
-        let metadata_floor = input.usize()?;
-
-        let declaration_count = input.usize()?;
-        let mut declarations = HashMap::with_capacity(declaration_count);
-        for _ in 0..declaration_count {
-            let tree = input.usize()?;
-            let span = input.span()?;
-            declarations.insert((tree, span), input.id()?);
-        }
-        let mut anonymous_types = HashMap::new();
-        for _ in 0..input.usize()? {
-            let names = input.strings()?;
-            anonymous_types.insert(names, input.id()?);
-        }
-        let loaded = read_loaded(&mut input)?;
-        let tree_assemblies = (0..input.usize()?)
-            .map(|_| u16::try_from(input.u32()?).ok())
-            .collect::<Option<Vec<u16>>>()?;
-        let lists = |input: &mut Reader<'_>| {
-            (0..input.usize()?)
-                .map(|_| {
-                    (0..input.usize()?)
-                        .map(|_| u16::try_from(input.u32()?).ok())
-                        .collect::<Option<Vec<u16>>>()
-                })
-                .collect::<Option<Vec<Vec<u16>>>>()
-        };
-        let assembly_references = lists(&mut input)?;
-        let source_friends = lists(&mut input)?;
-        let metadata_references = (0..input.usize()?)
-            .map(|_| input.strings())
-            .collect::<Option<Vec<Vec<String>>>>()?;
-        let assembly_nullable = (0..input.usize()?)
-            .map(|_| Some(input.u8()? != 0))
-            .collect::<Option<Vec<bool>>>()?;
-        let mut tree_assemblies_also = HashMap::new();
-        for _ in 0..input.usize()? {
-            let tree = input.usize()?;
-            let also = (0..input.usize()?)
-                .map(|_| u16::try_from(input.u32()?).ok())
-                .collect::<Option<Vec<u16>>>()?;
-            tree_assemblies_also.insert(tree, also);
-        }
-        let source_obsolete = input.table(Reader::notice)?;
-        let source_priorities = input.table(|input| Some(input.u32()?.cast_signed()))?;
-        let derivation_count = input.usize()?;
-        let mut source_derivation = HashMap::with_capacity(derivation_count);
-        for _ in 0..derivation_count {
-            let base = input.id()?;
-            let derived = input.ids()?;
-            source_derivation.insert(base, derived);
-        }
-        if !input.is_eof() || symbols.symbols.len() <= global.index() {
+        let Head {
+            option_sets,
+            trees,
+            symbols: symbol_count,
+            corlib_trees,
+            global_using_trees,
+            global,
+            metadata_floor,
+            metadata_end,
+            anonymous_types,
+            tree_assemblies,
+            assembly_references,
+            source_friends,
+            metadata_references,
+            assembly_nullable,
+            tree_assemblies_also,
+        } = *head?;
+        let sources = files
+            .into_iter()
+            .map(|(source, options)| Some((source, option_sets.get(options)?.clone())))
+            .collect::<Option<Vec<_>>>()?;
+        let symbols = Symbols::from_parts(Arena::of_chunks(arena)?, index);
+        let within = |symbol: SymbolId| symbol.index() < symbols.len();
+        if sources.len() != trees
+            || declared.len() != trees
+            || symbols.len() != symbol_count
+            || !within(global)
+            || metadata_floor > metadata_end
+            || metadata_end > symbols.len()
+            || !declared.iter().flatten().all(|(_, symbol)| within(*symbol))
+        {
             return None;
         }
+        let declarations = Declarations::of_files(declared);
+        let loaded = *loaded?;
+        let Tables {
+            obsolete: source_obsolete,
+            priorities: source_priorities,
+            derivation: source_derivation,
+        } = *tables?;
+        drop(assembling);
 
         let mut compilation = Self {
             trees: Trees::unparsed(sources),
@@ -299,11 +325,12 @@ impl Compilation {
             special_types: Default::default(),
             well_known: Default::default(),
             declarations,
-            declaration_nodes: HashMap::new(),
+            declaration_nodes: DeclaringNodes::default(),
             anonymous_types,
             corlib_trees,
             loaded,
             metadata_floor,
+            metadata_end,
             base_types: crate::compilation::SymbolCache::new(metadata_floor),
             resolving: Mutex::new(HashSet::new()),
             extensions: HashMap::new(),
@@ -333,14 +360,283 @@ impl Compilation {
             implicit_conversions: RwLock::new(HashMap::new()),
             symbol_types: crate::compilation::SymbolCache::new(metadata_floor),
         };
+        let indexing = crate::timing::phase("snapshot: indexes");
         compilation.derive_indexes();
+        drop(indexing);
         Some(compilation)
     }
 }
 
+// MARK: - sections
+
+/// How many files, symbols and containers are in a section of each: enough
+/// for the reading to be worth handing over, and few enough that the last
+/// ones do not keep one core busy alone.
+const FILES: usize = 1 << 9;
+const SYMBOLS: usize = CHUNK << 4;
+const CONTAINERS: usize = 1 << 12;
+
+const HEAD: u8 = 0;
+const LOADED: u8 = 1;
+const TABLES: u8 = 2;
+const TREES: u8 = 3;
+const ARENA: u8 = 4;
+const NAMES: u8 = 5;
+const DECLARATIONS: u8 = 6;
+
+/// A section read back. The parts of a table come in order.
+enum Section {
+    Head(Box<Head>),
+    Loaded(Box<Loaded>),
+    Tables(Box<Tables>),
+    /// The files, and which set of options each was parsed under.
+    Trees(Vec<(SourceText, usize)>),
+    /// The number of the first symbol, and the chunks of the arena from it.
+    Arena(usize, Vec<Vec<Symbol>>),
+    Names(Vec<(SymbolId, Arc<Names>)>),
+    /// What each file declares.
+    Declarations(Vec<Vec<(TextSpan, SymbolId)>>),
+}
+
+/// See [`Compilation::write_head`].
+struct Head {
+    option_sets: Vec<Arc<ParseOptions>>,
+    trees: usize,
+    symbols: usize,
+    corlib_trees: usize,
+    global_using_trees: Vec<usize>,
+    global: SymbolId,
+    metadata_floor: usize,
+    metadata_end: usize,
+    anonymous_types: HashMap<Vec<String>, SymbolId>,
+    tree_assemblies: Vec<u16>,
+    assembly_references: Vec<Vec<u16>>,
+    source_friends: Vec<Vec<u16>>,
+    metadata_references: Vec<Vec<String>>,
+    assembly_nullable: Vec<bool>,
+    tree_assemblies_also: HashMap<usize, Vec<u16>>,
+}
+
+/// See [`Compilation::write_tables`].
+struct Tables {
+    obsolete: SourceTable<Notice>,
+    priorities: SourceTable<i32>,
+    derivation: HashMap<SymbolId, Vec<SymbolId>>,
+}
+
+/// A snapshot smaller than this is read before the threads would start.
+const WORTH_THREADS: usize = 4 << 20;
+
+/// Every section of `input`, `limit` bytes in all: taken off it here, and
+/// read on every core.
+fn read_sections(input: &mut dyn std::io::Read, limit: usize) -> Option<Vec<Section>> {
+    let mut left = limit;
+    let mut next = || -> Option<Option<(u8, Vec<u8>)>> {
+        if left == 0 {
+            return Some(None);
+        }
+        let mut before = [0u8; 9];
+        input.read_exact(&mut before).ok()?;
+        left = left.checked_sub(before.len())?;
+        let length = u64::from_le_bytes(before[1..].try_into().ok()?);
+        let length = usize::try_from(length).ok()?;
+        left = left.checked_sub(length)?;
+        let mut bytes = vec![0u8; length];
+        input.read_exact(&mut bytes).ok()?;
+        Some(Some((before[0], bytes)))
+    };
+    let threads = crate::parallel::threads();
+    if limit < WORTH_THREADS || threads < 2 {
+        let mut sections = Vec::new();
+        while let Some((kind, bytes)) = next()? {
+            sections.push(read_section(kind, &bytes)?);
+        }
+        return Some(sections);
+    }
+
+    // As many as there are threads wait to be read, and no more: the bytes
+    // are let go as soon as they are.
+    let (hand, taken) = std::sync::mpsc::sync_channel::<(usize, u8, Vec<u8>)>(threads);
+    let taken = Mutex::new(taken);
+    let work = || {
+        let mut read = Vec::new();
+        loop {
+            let section = taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+            let Ok((at, kind, bytes)) = section else {
+                return read;
+            };
+            read.push((at, read_section(kind, &bytes)));
+        }
+    };
+    let work = &work;
+    let mut sections = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .filter_map(|_| crate::parallel::spawn_scoped(scope, READ_STACK, || work))
+            .collect();
+        let mut handed = 0;
+        let mut whole = !workers.is_empty();
+        while whole {
+            match next() {
+                Some(Some((kind, bytes))) => {
+                    whole = hand.send((handed, kind, bytes)).is_ok();
+                    handed += 1;
+                }
+                Some(None) => break,
+                None => whole = false,
+            }
+        }
+        // The workers stop when there is nobody left to hand them anything.
+        drop(hand);
+        let read: Vec<_> = workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect();
+        whole.then_some(read)
+    })?;
+    sections.sort_unstable_by_key(|(at, _)| *at);
+    sections.into_iter().map(|(_, section)| section).collect()
+}
+
+/// How much stack a thread that reads sections gets: a type is read as deep
+/// as its arguments nest.
+const READ_STACK: usize = 16 << 20;
+
+fn read_section(kind: u8, bytes: &[u8]) -> Option<Section> {
+    let mut input = Reader::new(bytes);
+    let section = match kind {
+        HEAD => Section::Head(Box::new(read_head(&mut input)?)),
+        LOADED => Section::Loaded(Box::new(read_loaded(&mut input)?)),
+        TABLES => Section::Tables(Box::new(read_tables(&mut input)?)),
+        TREES => Section::Trees(
+            (0..input.usize()?)
+                .map(|_| {
+                    let name = input.string()?;
+                    let text = input.string()?;
+                    Some((SourceText::new(name, text), input.usize()?))
+                })
+                .collect::<Option<_>>()?,
+        ),
+        ARENA => {
+            let start = input.count()?;
+            let count = input.usize()?;
+            let mut chunks = Vec::with_capacity(count.div_ceil(CHUNK));
+            for first in (0..count).step_by(CHUNK) {
+                let mut chunk = Vec::with_capacity(CHUNK.min(count - first));
+                for id in first..count.min(first + CHUNK) {
+                    let mut symbol = read_symbol(&mut input)?;
+                    symbol.id = SymbolId(u32::try_from(start + id).ok()?);
+                    chunk.push(symbol);
+                }
+                chunks.push(chunk);
+            }
+            Section::Arena(start, chunks)
+        }
+        NAMES => Section::Names(
+            (0..input.usize()?)
+                .map(|_| {
+                    let container = input.id()?;
+                    let count = input.usize()?;
+                    let mut names = Names::with_capacity_and_hasher(count, Default::default());
+                    for _ in 0..count {
+                        let name = input.string()?;
+                        names.insert(name, input.ids()?);
+                    }
+                    Some((container, Arc::new(names)))
+                })
+                .collect::<Option<_>>()?,
+        ),
+        DECLARATIONS => Section::Declarations(
+            (0..input.usize()?)
+                .map(|_| {
+                    (0..input.usize()?)
+                        .map(|_| Some((input.span()?, input.id()?)))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .collect::<Option<_>>()?,
+        ),
+        _ => return None,
+    };
+    input.is_eof().then_some(section)
+}
+
+fn read_head(input: &mut Reader<'_>) -> Option<Head> {
+    let option_sets = (0..input.usize()?)
+        .map(|_| {
+            let options = ParseOptions::with_symbols(input.strings()?);
+            let version = input.string()?.parse().ok()?;
+            Some(Arc::new(options.with_language_version(version)))
+        })
+        .collect::<Option<_>>()?;
+    let assemblies = |input: &mut Reader<'_>| {
+        (0..input.usize()?)
+            .map(|_| u16::try_from(input.u32()?).ok())
+            .collect::<Option<Vec<u16>>>()
+    };
+    let lists = |input: &mut Reader<'_>| {
+        (0..input.usize()?)
+            .map(|_| assemblies(input))
+            .collect::<Option<Vec<Vec<u16>>>>()
+    };
+    // Read in the order they are given here, which is that of the writing.
+    Some(Head {
+        option_sets,
+        trees: input.count()?,
+        symbols: input.count()?,
+        corlib_trees: input.count()?,
+        global_using_trees: input.usizes()?,
+        global: input.id()?,
+        metadata_floor: input.count()?,
+        metadata_end: input.count()?,
+        anonymous_types: (0..input.usize()?)
+            .map(|_| {
+                let names = input.strings()?;
+                Some((names, input.id()?))
+            })
+            .collect::<Option<_>>()?,
+        tree_assemblies: assemblies(input)?,
+        assembly_references: lists(input)?,
+        source_friends: lists(input)?,
+        metadata_references: (0..input.usize()?)
+            .map(|_| input.strings())
+            .collect::<Option<_>>()?,
+        assembly_nullable: (0..input.usize()?)
+            .map(|_| Some(input.u8()? != 0))
+            .collect::<Option<_>>()?,
+        tree_assemblies_also: (0..input.usize()?)
+            .map(|_| {
+                let tree = input.count()?;
+                Some((tree, assemblies(input)?))
+            })
+            .collect::<Option<_>>()?,
+    })
+}
+
+fn read_tables(input: &mut Reader<'_>) -> Option<Tables> {
+    let obsolete = input.table(Reader::notice)?;
+    let priorities = input.table(|input| Some(input.u32()?.cast_signed()))?;
+    let count = input.usize()?;
+    let mut derivation = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let base = input.id()?;
+        derivation.insert(base, input.ids()?);
+    }
+    Some(Tables {
+        obsolete,
+        priorities,
+        derivation,
+    })
+}
+
 // MARK: - symbols
 
-fn write_symbol(out: &mut Writer<'_>, symbol: &Symbol) {
+fn write_symbol(out: &mut Writer, symbol: &Symbol) {
     out.u8(symbol_kind(symbol.kind));
     out.str(&symbol.name);
     out.option_id(symbol.container);
@@ -600,7 +896,7 @@ fn read_symbol(input: &mut Reader<'_>) -> Option<Symbol> {
 
 // MARK: - what came out of metadata
 
-fn write_loaded(out: &mut Writer<'_>, loaded: &Loaded) {
+fn write_loaded(out: &mut Writer, loaded: &Loaded) {
     let mut types: Vec<_> = loaded.types.iter().collect();
     types.sort_by_key(|(id, _)| id.0);
     out.usize(types.len());
@@ -1118,67 +1414,27 @@ fn special_index(special: SpecialType) -> usize {
 
 // MARK: - the bytes
 
-/// Streaming buffer size (1 MiB) for snapshot reads and writes.
-const IO_BUFFER_BYTES: usize = 1 << 20;
-
 /// Integers as LEB128: most of what is written is a small id or a length.
-struct Writer<'a> {
-    out: &'a mut dyn std::io::Write,
+struct Writer {
     buf: Vec<u8>,
-    error: Option<std::io::Error>,
 }
 
-impl<'a> Writer<'a> {
-    fn new(out: &'a mut dyn std::io::Write) -> Self {
-        Self {
-            out,
-            buf: Vec::with_capacity(IO_BUFFER_BYTES),
-            error: None,
-        }
+impl Writer {
+    const fn new() -> Self {
+        Self { buf: Vec::new() }
     }
 
-    #[inline(never)]
-    fn flush_buf(&mut self) {
-        if self.buf.is_empty() {
-            return;
-        }
-        if self.error.is_none()
-            && let Err(error) = self.out.write_all(&self.buf)
-        {
-            self.error = Some(error);
-        }
-        self.buf.clear();
+    fn finish(self) -> Vec<u8> {
+        self.buf
     }
 
     #[inline]
     fn write_slice(&mut self, data: &[u8]) {
-        if self.buf.len() + data.len() > IO_BUFFER_BYTES {
-            self.flush_buf();
-            if data.len() >= IO_BUFFER_BYTES {
-                if self.error.is_none()
-                    && let Err(error) = self.out.write_all(data)
-                {
-                    self.error = Some(error);
-                }
-                return;
-            }
-        }
         self.buf.extend_from_slice(data);
-    }
-
-    fn finish(mut self) -> std::io::Result<()> {
-        self.flush_buf();
-        match self.error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
     }
 
     #[inline]
     fn u8(&mut self, value: u8) {
-        if self.buf.len() == IO_BUFFER_BYTES {
-            self.flush_buf();
-        }
         self.buf.push(value);
     }
 
@@ -1446,82 +1702,29 @@ impl<'a> Writer<'a> {
 }
 
 struct Reader<'a> {
-    input: &'a mut dyn std::io::Read,
-    buf: Vec<u8>,
+    bytes: &'a [u8],
     pos: usize,
-    filled: usize,
-    limit: usize,
-    read_total: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(input: &'a mut dyn std::io::Read, limit: usize) -> Self {
-        Self {
-            input,
-            buf: vec![0u8; IO_BUFFER_BYTES.min(limit.max(64))],
-            pos: 0,
-            filled: 0,
-            limit,
-            read_total: 0,
-        }
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
     }
 
-    fn refill(&mut self) -> bool {
-        if self.pos < self.filled {
-            self.buf.copy_within(self.pos..self.filled, 0);
-            self.filled -= self.pos;
-        } else {
-            self.filled = 0;
-        }
-        self.pos = 0;
-        loop {
-            match self.input.read(&mut self.buf[self.filled..]) {
-                Ok(0) => return false,
-                Ok(n) => {
-                    self.filled += n;
-                    return true;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return false,
-            }
-        }
+    fn take(&mut self, length: usize) -> Option<&'a [u8]> {
+        let taken = self.bytes.get(self.pos..self.pos.checked_add(length)?)?;
+        self.pos += length;
+        Some(taken)
     }
 
-    fn read_exact_into(&mut self, mut dst: &mut [u8]) -> Option<()> {
-        let len = dst.len();
-        if len > self.limit.saturating_sub(self.read_total) {
-            return None;
-        }
-        while !dst.is_empty() {
-            let avail = self.filled - self.pos;
-            if avail > 0 {
-                let take = avail.min(dst.len());
-                dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
-                self.pos += take;
-                dst = &mut dst[take..];
-            } else if dst.len() >= self.buf.len() {
-                self.input.read_exact(dst).ok()?;
-                break;
-            } else if !self.refill() {
-                return None;
-            }
-        }
-        self.read_total += len;
-        Some(())
-    }
-
-    fn is_eof(&mut self) -> bool {
-        self.pos == self.filled && !self.refill()
+    const fn is_eof(&self) -> bool {
+        self.pos == self.bytes.len()
     }
 
     #[inline]
     fn u8(&mut self) -> Option<u8> {
-        if self.pos == self.filled && !self.refill() {
-            return None;
-        }
-        let byte = self.buf[self.pos];
+        let byte = *self.bytes.get(self.pos)?;
         self.pos += 1;
-        self.read_total += 1;
         Some(byte)
     }
 
@@ -1530,11 +1733,7 @@ impl<'a> Reader<'a> {
     fn token(&mut self) -> Option<Option<[u8; 8]>> {
         match self.u8()? {
             0 => Some(None),
-            1 => {
-                let mut bytes = [0u8; 8];
-                self.read_exact_into(&mut bytes)?;
-                Some(Some(bytes))
-            }
+            1 => Some(Some(self.take(8)?.try_into().ok()?)),
             _ => None,
         }
     }
@@ -1563,25 +1762,28 @@ impl<'a> Reader<'a> {
         u32::try_from(self.u64()?).ok()
     }
 
+    /// How many of something follow.
     fn usize(&mut self) -> Option<usize> {
-        let value = usize::try_from(self.u64()?).ok()?;
-        // No count in a well-formed snapshot is larger than what is left of
-        // it; a damaged one must not ask for gigabytes.
-        (value <= self.limit).then_some(value)
+        // No list in a well-formed section is longer than the section; a
+        // damaged one must not ask for gigabytes.
+        self.count().filter(|&value| value <= self.bytes.len())
+    }
+
+    /// A number of something that does not follow: which file, how many
+    /// symbols there are in all.
+    fn count(&mut self) -> Option<usize> {
+        usize::try_from(self.u64()?).ok()
     }
 
     fn usizes(&mut self) -> Option<Vec<usize>> {
-        (0..self.usize()?).map(|_| self.usize()).collect()
+        (0..self.usize()?).map(|_| self.count()).collect()
     }
 
     fn string(&mut self) -> Option<String> {
         let length = self.usize()?;
-        if length > self.limit.saturating_sub(self.read_total) {
-            return None;
-        }
-        let mut bytes = vec![0u8; length];
-        self.read_exact_into(&mut bytes)?;
-        String::from_utf8(bytes).ok()
+        std::str::from_utf8(self.take(length)?)
+            .ok()
+            .map(str::to_string)
     }
 
     fn strings(&mut self) -> Option<Vec<String>> {
@@ -1609,15 +1811,15 @@ impl<'a> Reader<'a> {
     fn table<T>(&mut self, said: impl Fn(&mut Self) -> Option<T>) -> Option<SourceTable<T>> {
         let mut table = SourceTable::default();
         for _ in 0..self.usize()? {
-            let (id, tree) = (self.id()?, self.usize()?);
+            let (id, tree) = (self.id()?, self.count()?);
             table.symbols.insert(id, (said(self)?, tree));
         }
         for _ in 0..self.usize()? {
-            let tree = self.usize()?;
+            let tree = self.count()?;
             table.files.insert(tree, said(self)?);
         }
         for _ in 0..self.usize()? {
-            table.from_constants.insert(self.usize()?);
+            table.from_constants.insert(self.count()?);
         }
         Some(table)
     }
@@ -1643,7 +1845,7 @@ impl<'a> Reader<'a> {
     }
 
     fn location(&mut self) -> Option<Location> {
-        let tree = self.usize()?;
+        let tree = self.count()?;
         Some(Location::new(tree, self.span()?))
     }
 
@@ -1831,21 +2033,67 @@ namespace Game {
         assert!(Compilation::read_snapshot(b"nonsense").is_none());
     }
 
+    /// Enough of everything for several sections of it, and for them to be
+    /// read by several threads.
+    #[test]
+    fn a_large_program_reads_back_section_by_section() {
+        let comment = "/".repeat(8 << 10);
+        let files: Vec<_> = (0..FILES + 40)
+            .map(|at| {
+                let fields: String = (0..60).map(|n| format!("int f{n}; ")).collect();
+                let text = format!(
+                    "{comment}
+namespace N{at} {{ class C{at} {{ {fields} }} }}"
+                );
+                rustlyn_syntax::parse(SourceText::new(format!("{at}.cs"), text))
+            })
+            .collect();
+        let compilation = Compilation::create(files);
+        assert!(compilation.symbols().len() > SYMBOLS);
+        let bytes = compilation.write_snapshot();
+        assert!(bytes.len() > WORTH_THREADS);
+        let read = Compilation::read_snapshot(&bytes).expect("reads back");
+        assert_eq!(read.first_declaration_difference(&compilation), None);
+        assert_eq!(read.write_snapshot(), bytes);
+        assert!(Compilation::read_snapshot(&bytes[..bytes.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn each_file_is_of_the_version_of_the_language_it_was_of() {
+        let written = |version: LanguageVersion, name: &str| {
+            let options = ParseOptions::with_symbols(["UNITY"]).with_language_version(version);
+            rustlyn_syntax::parse_with(SourceText::new(name, "class A { int field; }"), &options)
+        };
+        let compilation = Compilation::create(vec![
+            written(LanguageVersion::CSharp9, "A.cs"),
+            written(LanguageVersion::CSharp7_3, "B.cs"),
+            written(LanguageVersion::Preview, "C.cs"),
+        ]);
+        let read = Compilation::read_snapshot(&compilation.write_snapshot()).expect("reads back");
+        assert_eq!(read.language_version(), LanguageVersion::CSharp9);
+        for index in 0..compilation.trees().len() {
+            assert_eq!(
+                read.trees().language_version(index),
+                compilation.trees().language_version(index)
+            );
+            assert_eq!(
+                read.trees().defined(index),
+                compilation.trees().defined(index)
+            );
+        }
+    }
+
     #[test]
     fn a_loaded_extension_type_ref_survives_a_snapshot_round_trip() {
-        let mut bytes = Vec::new();
         let loaded = TypeSyntaxRef::loaded(SymbolId(42));
         let source = TypeSyntaxRef(Location::new(3, TextSpan::new(10, 5)));
-        {
-            let mut writer = Writer::new(&mut bytes);
-            writer.option_type_ref(Some(loaded));
-            writer.option_type_ref(Some(source));
-            writer.option_type_ref(None);
-            writer.finish().expect("write to Vec");
-        }
+        let mut writer = Writer::new();
+        writer.option_type_ref(Some(loaded));
+        writer.option_type_ref(Some(source));
+        writer.option_type_ref(None);
+        let bytes = writer.finish();
 
-        let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let mut reader = Reader::new(&mut cursor, bytes.len());
+        let mut reader = Reader::new(&bytes);
         let read_loaded = reader
             .option_type_ref()
             .expect("loaded ref reads back")

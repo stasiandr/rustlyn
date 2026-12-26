@@ -7,10 +7,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rustlyn_text::TextSpan;
 
+use crate::arena::Arena;
 use crate::corlib::SpecialType;
 use crate::fxhash::FxHashMap;
 
@@ -559,46 +560,64 @@ pub struct Symbol {
     pub detail: Detail,
 }
 
+/// Calls `$visit` with every place in the trees `$symbol` points at, to be
+/// changed where `mut` is said.
+macro_rules! locations_of {
+    ($symbol:expr, $visit:expr, $($mutable:tt)?) => {{
+        let symbol = $symbol;
+        for location in &$($mutable)? symbol.locations {
+            $visit(location);
+        }
+        let (first, second) = match &$($mutable)? symbol.detail {
+            Detail::Namespace => (None, None),
+            Detail::NamedType(detail) => {
+                for TypeSyntaxRef(location) in &$($mutable)? detail.base_types {
+                    $visit(location);
+                }
+                (Some(&$($mutable)? detail.enum_underlying), None)
+            }
+            Detail::Method(detail) => (
+                Some(&$($mutable)? detail.return_type),
+                Some(&$($mutable)? detail.extended),
+            ),
+            Detail::Field(detail) => (Some(&$($mutable)? detail.ty), None),
+            Detail::Property(detail) => (
+                Some(&$($mutable)? detail.ty),
+                Some(&$($mutable)? detail.extended),
+            ),
+            Detail::Event(detail) => (Some(&$($mutable)? detail.ty), None),
+            Detail::Parameter(detail) => (Some(&$($mutable)? detail.ty), None),
+            Detail::TypeParameter(detail) => {
+                for TypeSyntaxRef(location) in &$($mutable)? detail.constraints {
+                    $visit(location);
+                }
+                (None, None)
+            }
+            Detail::Local(detail) => (Some(&$($mutable)? detail.ty), None),
+        };
+        for written in [first, second].into_iter().flatten() {
+            if let Some(TypeSyntaxRef(location)) = written {
+                $visit(location);
+            }
+        }
+    }};
+}
+
 impl Symbol {
     /// Every place in the trees this symbol points at: where it was
     /// declared, and each type written for it — for moving them where a
     /// tree was edited (`Compilation::with_tree_replaced`).
     pub(crate) fn for_each_location(&mut self, visit: &mut dyn FnMut(&mut Location)) {
-        for location in &mut self.locations {
-            visit(location);
-        }
-        let written = |reference: &mut Option<TypeSyntaxRef>,
-                       visit: &mut dyn FnMut(&mut Location)| {
-            if let Some(TypeSyntaxRef(location)) = reference {
-                visit(location);
-            }
-        };
-        match &mut self.detail {
-            Detail::Namespace => {}
-            Detail::NamedType(detail) => {
-                for TypeSyntaxRef(location) in &mut detail.base_types {
-                    visit(location);
-                }
-                written(&mut detail.enum_underlying, visit);
-            }
-            Detail::Method(detail) => {
-                written(&mut detail.return_type, visit);
-                written(&mut detail.extended, visit);
-            }
-            Detail::Field(detail) => written(&mut detail.ty, visit),
-            Detail::Property(detail) => {
-                written(&mut detail.ty, visit);
-                written(&mut detail.extended, visit);
-            }
-            Detail::Event(detail) => written(&mut detail.ty, visit),
-            Detail::Parameter(detail) => written(&mut detail.ty, visit),
-            Detail::TypeParameter(detail) => {
-                for TypeSyntaxRef(location) in &mut detail.constraints {
-                    visit(location);
-                }
-            }
-            Detail::Local(detail) => written(&mut detail.ty, visit),
-        }
+        locations_of!(self, visit, mut);
+    }
+
+    /// Whether any place this symbol points at is in one of the trees `among`
+    /// says yes to.
+    pub(crate) fn points_into(&self, among: impl Fn(usize) -> bool) -> bool {
+        let mut found = false;
+        let mut look = |location: &Location| found |= among(location.tree);
+        locations_of!(self, look,);
+        found
     }
 
     #[must_use]
@@ -674,14 +693,19 @@ impl Symbol {
     }
 }
 
+/// The members of one container, by name.
+pub(crate) type Names = FxHashMap<String, Vec<SymbolId>>;
+
 /// The arena every symbol of one compilation lives in.
 #[derive(Clone, Debug)]
 pub struct Symbols {
-    pub(crate) symbols: Vec<Symbol>,
+    pub(crate) symbols: Arena,
     /// Members by container and then by name, so lookup neither scans nor
     /// builds a key: a compiler looks a name up far more often than it
     /// declares one, and `(SymbolId, String)` would allocate on every one.
-    pub(crate) index: FxHashMap<SymbolId, FxHashMap<String, Vec<SymbolId>>>,
+    /// Each container's is shared with the tables cloned from this one, until
+    /// it changes.
+    pub(crate) index: FxHashMap<SymbolId, Arc<Names>>,
     /// The symbols made while binding, which a body may need where the
     /// declarations could not know it would: the anonymous delegate type of
     /// `var f = (ref int x) => x;` exists because of what the lambda is.
@@ -750,7 +774,7 @@ impl Symbols {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            symbols: Vec::new(),
+            symbols: Arena::default(),
             index: FxHashMap::default(),
             late: Late::new(),
         }
@@ -758,10 +782,7 @@ impl Symbols {
 
     /// Builds the table from symbols and their index, as a snapshot reads
     /// them back.
-    pub(crate) fn from_parts(
-        symbols: Vec<Symbol>,
-        index: FxHashMap<SymbolId, FxHashMap<String, Vec<SymbolId>>>,
-    ) -> Self {
+    pub(crate) fn from_parts(symbols: Arena, index: FxHashMap<SymbolId, Arc<Names>>) -> Self {
         Self {
             symbols,
             index,
@@ -821,12 +842,7 @@ impl Symbols {
         });
         if let Some(container) = container {
             self.symbols[container.index()].members.push(id);
-            self.index
-                .entry(container)
-                .or_default()
-                .entry(name)
-                .or_default()
-                .push(id);
+            self.names_mut(container).entry(name).or_default().push(id);
         }
         id
     }
@@ -860,6 +876,16 @@ impl Symbols {
         id
     }
 
+    /// The members of `container` by name, to be changed.
+    fn names_mut(&mut self, container: SymbolId) -> &mut Names {
+        Arc::make_mut(self.index.entry(container).or_default())
+    }
+
+    /// The members of `container` by name, to be changed where it has any.
+    pub(crate) fn known_names_mut(&mut self, container: SymbolId) -> Option<&mut Names> {
+        self.index.get_mut(&container).map(Arc::make_mut)
+    }
+
     /// Takes a member out of its container, where no lookup finds it again.
     /// The symbol itself stays, for whatever already refers to it.
     pub fn withdraw(&mut self, id: SymbolId) {
@@ -871,8 +897,7 @@ impl Symbols {
             .members
             .retain(|member| *member != id);
         if let Some(found) = self
-            .index
-            .get_mut(&container)
+            .known_names_mut(container)
             .and_then(|members| members.get_mut(&name))
         {
             found.retain(|member| *member != id);
@@ -898,12 +923,7 @@ impl Symbols {
                 self.symbols[container.index()].members.push(id);
             }
             if let Some(name) = name {
-                self.index
-                    .entry(container)
-                    .or_default()
-                    .entry(name)
-                    .or_default()
-                    .push(id);
+                self.names_mut(container).entry(name).or_default().push(id);
             }
         }
     }
@@ -917,7 +937,7 @@ impl Symbols {
         }
         let old = std::mem::replace(&mut symbol.name, name.clone());
         if let Some(container) = symbol.container
-            && let Some(members) = self.index.get_mut(&container)
+            && let Some(members) = self.known_names_mut(container)
         {
             if let Some(ids) = members.get_mut(&old) {
                 ids.retain(|member| *member != id);
@@ -941,7 +961,7 @@ impl Symbols {
         self.symbols[container.index()]
             .members
             .retain(|member| *member != id);
-        if let Some(members) = self.index.get_mut(&container)
+        if let Some(members) = self.known_names_mut(container)
             && let Some(ids) = members.get_mut(&name)
         {
             ids.retain(|member| *member != id);
@@ -992,8 +1012,7 @@ impl Symbols {
             .members
             .retain(|id| *id != member);
         if let Some(named) = self
-            .index
-            .get_mut(&container)
+            .known_names_mut(container)
             .and_then(|members| members.get_mut(&name))
         {
             named.retain(|id| *id != member);

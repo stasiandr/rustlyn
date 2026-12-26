@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use lsp_server::Connection;
 use rustlyn_ide::Session;
+use rustlyn_ide::generated_code;
 use rustlyn_ide::generators::{Folder, Generators, morpeh::Morpeh};
 use serde_json::Value;
 
@@ -82,12 +83,7 @@ pub fn run_with_connection(connection: Connection, args: CliArgs) -> Result<(), 
     ));
     let _ = session.share_assembly_cache(assembly_cache);
 
-    let is_unity_project = paths
-        .root()
-        .join("ProjectSettings")
-        .join("ProjectVersion.txt")
-        .is_file();
-
+    let has_host = discover_genhost_binary(args.genhost.as_deref()).is_some();
     let genhost_setup = if let Some(gen_dir) = args.generated_dir {
         log_info!(
             "using external generated-code folder '{}'",
@@ -99,19 +95,22 @@ pub fn run_with_connection(connection: Connection, args: CliArgs) -> Result<(), 
                 .with(Morpeh::default()),
         );
         None
-    } else if is_unity_project {
-        // For Unity workspaces, write real generator output to `<root>/Temp/GeneratedCode/<Assembly>`.
-        // `rustlyn-ide` natively reads `Temp/GeneratedCode` directly into `project.generated`.
-        // When `rustlyn-genhost` is available (or `Temp/GeneratedCode` already has generated `.cs`
-        // files), disable `Generators::builtin()` (`Morpeh`) so `Semantic::build` takes its fast
-        // streaming `ParseQueue` + `with_trees_replaced` path instead of materializing every
-        // `SyntaxTree` in memory on every incremental compile.
-        let gen_output_dir = paths.root().join("Temp").join("GeneratedCode");
-        let has_genhost = discover_genhost_binary(args.genhost.as_deref()).is_some();
-        if has_genhost || dir_has_cs_files(&gen_output_dir) {
+    } else if !has_host || generated_code::make_home(paths.root()).is_ok() {
+        // `rustlyn-ide` reads the generated code in the project by itself, and
+        // the generator host keeps it fresh. In a Unity project with real
+        // output there, or a host to make it, the emulated generators have
+        // nothing to add, and a compile without any does not hold every tree
+        // in memory.
+        session.trust_generated_code();
+        let has_output = || {
+            generated_code::places(paths.root())
+                .iter()
+                .any(|place| dir_has_cs_files(place))
+        };
+        if generated_code::is_unity(paths.root()) && (has_host || has_output()) {
             session.set_generators(Generators::none());
         }
-        Some((gen_output_dir, args.genhost))
+        Some((generated_code::folder(paths.root()), args.genhost))
     } else {
         let gen_cache_dir = workspace_cache.join("generated");
         session.set_generators(
@@ -131,7 +130,10 @@ pub fn run_with_connection(connection: Connection, args: CliArgs) -> Result<(), 
         legend,
     ));
 
-    scheduler::run_event_loop(connection, state, genhost_setup);
+    scheduler::run_event_loop(connection, state.clone(), genhost_setup);
+    // Not dropped: letting go of a large project's symbols one by one takes
+    // seconds, and the process that ends now lets go of them all at once.
+    std::mem::forget(state);
     Ok(())
 }
 

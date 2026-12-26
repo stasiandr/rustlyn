@@ -637,7 +637,9 @@ impl VirtualDocs {
     /// `rustlyn-generated:///...` URI so the editor opens it read-only.
     /// Otherwise returns the real `file://` URI if the file exists on disk, or
     /// materializes an in-memory generated file into `<cache-dir>/virtual/generated/`.
-    pub fn uri_for_generated<F>(&self, workspace_root: &Path, abs_path: &Path, load_text: F) -> Uri
+    ///
+    /// The URI has the path relative to the first of `roots` it is under.
+    pub fn uri_for_generated<F>(&self, roots: &[&Path], abs_path: &Path, load_text: F) -> Uri
     where
         F: FnOnce() -> Option<String>,
     {
@@ -652,7 +654,7 @@ impl VirtualDocs {
                     return parse_uri_or_fallback(existing);
                 }
             }
-            let uri = build_generated_uri(workspace_root, &normalized);
+            let uri = build_generated_uri(roots, &normalized);
             let mut reg = self
                 .registry
                 .write()
@@ -668,7 +670,7 @@ impl VirtualDocs {
         }
 
         // In-memory generated file on a client without `textDocumentContent`.
-        let rel = generated_relative_segments(workspace_root, &normalized);
+        let rel = generated_relative_segments(roots, &normalized);
         let mut out_path = self.virtual_cache_dir.join("generated");
         for seg in rel {
             out_path.push(seg);
@@ -680,8 +682,8 @@ impl VirtualDocs {
     }
 }
 
-fn build_generated_uri(workspace_root: &Path, abs_path: &Path) -> String {
-    let segs = generated_relative_segments(workspace_root, abs_path);
+fn build_generated_uri(roots: &[&Path], abs_path: &Path) -> String {
+    let segs = generated_relative_segments(roots, abs_path);
     let mut uri = format!("{GENERATED_SCHEME}://");
     for seg in segs {
         uri.push('/');
@@ -690,11 +692,10 @@ fn build_generated_uri(workspace_root: &Path, abs_path: &Path) -> String {
     uri
 }
 
-fn generated_relative_segments(workspace_root: &Path, abs_path: &Path) -> Vec<String> {
-    let rel = abs_path
-        .strip_prefix(workspace_root.join("obj").join("rustlyn-generated"))
-        .or_else(|_| abs_path.strip_prefix(workspace_root.join("Temp").join("GeneratedCode")))
-        .or_else(|_| abs_path.strip_prefix(workspace_root))
+fn generated_relative_segments(roots: &[&Path], abs_path: &Path) -> Vec<String> {
+    let rel = roots
+        .iter()
+        .find_map(|root| abs_path.strip_prefix(root).ok())
         .unwrap_or(abs_path);
     let segs: Vec<String> = rel
         .components()
@@ -839,7 +840,8 @@ mod tests {
             Path::new("/proj/game-client")
         };
         let gen_path = root.join("obj/rustlyn-generated/Assembly-CSharp/Morpeh/Foo.g.cs");
-        let gen_uri = vdocs.uri_for_generated(root, &gen_path, || None);
+        let place = root.join("obj/rustlyn-generated");
+        let gen_uri = vdocs.uri_for_generated(&[&place, root], &gen_path, || None);
         assert_eq!(
             gen_uri.as_str(),
             "rustlyn-generated:///Assembly-CSharp/Morpeh/Foo.g.cs"

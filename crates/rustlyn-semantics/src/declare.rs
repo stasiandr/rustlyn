@@ -10,7 +10,7 @@
 //! two `namespace Foo` blocks are one namespace, and two halves of a partial
 //! class are one type with two locations.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rustlyn_diagnostics::{Diagnostic, ErrorCode};
 use rustlyn_syntax::{SyntaxKind, SyntaxNode, SyntaxToken, SyntaxTree, TokenValue};
@@ -30,6 +30,55 @@ use crate::symbol::{
 pub(crate) enum TreeSource<'a> {
     Parsed(&'a [SyntaxTree], &'a [TreeFacts]),
     Parsing(&'a crate::compilation::ParseQueue),
+    /// A few files of many, over a table that holds the others already.
+    Edited(&'a EditedTrees<'a>),
+}
+
+/// The files declared again into a table made before, among all the files.
+pub(crate) struct EditedTrees<'a> {
+    fresh: BTreeMap<usize, (SyntaxTree, TreeFacts)>,
+    /// The files as they were: right for all but the fresh ones.
+    all: &'a crate::trees::Trees,
+    len: usize,
+}
+
+impl<'a> EditedTrees<'a> {
+    pub(crate) fn new(
+        fresh: &BTreeMap<usize, SyntaxTree>,
+        all: &'a crate::trees::Trees,
+        len: usize,
+    ) -> Self {
+        let list: Vec<(usize, &SyntaxTree)> = fresh.iter().map(|(at, tree)| (*at, tree)).collect();
+        let facts = crate::parallel::map(&list, |(_, tree)| TreeFacts::of(tree));
+        let fresh = list
+            .into_iter()
+            .zip(facts)
+            .map(|((at, tree), facts)| (at, (tree.clone(), facts)))
+            .collect();
+        Self { fresh, all, len }
+    }
+
+    /// The shape of every `new { ... }` in the edited files, in order.
+    pub(crate) fn anonymous_shapes(&self) -> Vec<(Vec<String>, Location)> {
+        self.fresh
+            .iter()
+            .flat_map(|(index, (_, facts))| facts.shapes(*index))
+            .collect()
+    }
+
+    fn source_text(&self, index: usize) -> Option<&str> {
+        match self.fresh.get(&index) {
+            Some((tree, _)) => Some(tree.source().text()),
+            None => self.all.source(index).map(rustlyn_text::SourceText::text),
+        }
+    }
+
+    fn tree(&self, index: usize) -> Option<SyntaxTree> {
+        match self.fresh.get(&index) {
+            Some((tree, _)) => Some(tree.clone()),
+            None => self.all.get_ephemeral(index),
+        }
+    }
 }
 
 impl<'a> TreeSource<'a> {
@@ -37,6 +86,7 @@ impl<'a> TreeSource<'a> {
         match self {
             Self::Parsed(trees, _) => trees.len(),
             Self::Parsing(queue) => queue.len(),
+            Self::Edited(edited) => edited.len,
         }
     }
 
@@ -44,6 +94,7 @@ impl<'a> TreeSource<'a> {
         match self {
             Self::Parsed(trees, _) => trees.get(index).map(|tree| tree.source().text()),
             Self::Parsing(queue) => queue.source_text(index),
+            Self::Edited(edited) => edited.source_text(index),
         }
     }
 
@@ -61,6 +112,7 @@ impl<'a> TreeSource<'a> {
                 }
                 cache.get(&index)?.root().find_node(span)
             }
+            Self::Edited(edited) => edited.tree(index)?.root().find_node(span),
         }
     }
 
@@ -68,6 +120,7 @@ impl<'a> TreeSource<'a> {
         match self {
             Self::Parsed(trees, _) => trees.get(index)?.root().find_node(span),
             Self::Parsing(queue) => queue.reparse(index)?.root().find_node(span),
+            Self::Edited(edited) => edited.tree(index)?.root().find_node(span),
         }
     }
 }
@@ -104,6 +157,20 @@ impl TreeFacts {
             }
         }
         facts
+    }
+
+    /// The shape of every `new { ... }` of the file at `index`, in order,
+    /// and where each is.
+    fn shapes(&self, index: usize) -> Vec<(Vec<String>, Location)> {
+        self.anonymous_objects
+            .iter()
+            .map(|node| {
+                (
+                    anonymous_member_names(node),
+                    Location::new(index, node.span()),
+                )
+            })
+            .collect()
     }
 }
 
@@ -160,6 +227,9 @@ pub(crate) struct Declarer<'a> {
     /// get from a piece of syntax back to what it declared.
     pub(crate) declarations: HashMap<(usize, TextSpan), SymbolId>,
     global: SymbolId,
+    /// The symbols already in the table that came out of metadata: a type of
+    /// the source is never another part of one of these.
+    metadata: std::ops::Range<usize>,
     tree: usize,
     /// Types that may still need the constructor nobody wrote, with the
     /// location its declaration carries (no `SyntaxNode` retained).
@@ -193,8 +263,19 @@ impl<'a> Declarer<'a> {
     pub(crate) fn new(trees: TreeSource<'a>) -> Self {
         let mut symbols = Symbols::new();
         let global = symbols.add(SymbolKind::Namespace, "", None, Detail::Namespace);
+        Self::over(symbols, global, trees, 0..0)
+    }
+
+    /// Declares into a table that has symbols already.
+    pub(crate) fn over(
+        symbols: Symbols,
+        global: SymbolId,
+        trees: TreeSource<'a>,
+        metadata: std::ops::Range<usize>,
+    ) -> Self {
         Self {
             trees,
+            metadata,
             current: None,
             symbols,
             diagnostics: Vec::new(),
@@ -219,6 +300,10 @@ impl<'a> Declarer<'a> {
                 Some((trees.get(self.tree)?, facts.get(self.tree)?))
             }
             TreeSource::Parsing(_) => self.current.as_ref().map(|(tree, facts)| (tree, facts)),
+            TreeSource::Edited(edited) => edited
+                .fresh
+                .get(&self.tree)
+                .map(|(tree, facts)| (tree, facts)),
         }
     }
 
@@ -242,16 +327,11 @@ impl<'a> Declarer<'a> {
                     .map(|diagnostic| (index, diagnostic.clone()))
                     .collect();
                 let is_global_using = crate::compilation::has_global_using(tree);
-                let shapes: Vec<(Vec<String>, Location)> = facts
-                    .anonymous_objects
-                    .iter()
-                    .map(|node| {
-                        (
-                            anonymous_member_names(node),
-                            Location::new(index, node.span()),
-                        )
-                    })
-                    .collect();
+                // Over a table made before, their classes are there.
+                let shapes = match self.trees {
+                    TreeSource::Edited(_) => Vec::new(),
+                    _ => facts.shapes(index),
+                };
                 (syntax_diags, is_global_using, shapes, tree.root())
             };
             self.syntax_diagnostics.extend(syntax_diags);
@@ -1724,6 +1804,7 @@ impl<'a> Declarer<'a> {
                 let symbol = self.symbols.get(*id);
                 symbol.kind == SymbolKind::NamedType
                     && symbol.as_named_type().is_some_and(|d| d.arity == arity)
+                    && !self.metadata.contains(&id.index())
                     && self.symbols.file_of(*id) == file
             });
         if let Some(existing) = existing {
@@ -3482,6 +3563,23 @@ fn type_parameter_names(node: &SyntaxNode) -> Vec<String> {
 }
 
 /// Flattens `A.B.C` into its parts, left to right.
+/// The names a namespace declaration nests, `A`, `B` and `C` of `A.B.C`.
+pub(crate) fn namespace_parts(node: &SyntaxNode) -> Vec<String> {
+    let name = node.children().find(|child| child.kind().is_type_node());
+    name.map_or_else(Vec::new, |name| {
+        name_parts(&name)
+            .into_iter()
+            .map(|(part, _)| part)
+            .collect()
+    })
+}
+
+/// The name and arity of the type a declaration declares.
+pub(crate) fn type_name(node: &SyntaxNode) -> Option<(String, usize)> {
+    let name = name_token(node)?.value_text().to_string();
+    Some((name, type_parameter_names(node).len()))
+}
+
 fn name_parts(name: &SyntaxNode) -> Vec<(String, SyntaxToken)> {
     let mut parts = Vec::new();
     collect_name_parts(name, &mut parts);

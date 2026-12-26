@@ -36,7 +36,8 @@ each line on stdout is a JSON response (`id`, `ok`, optional `error`, `generated
 * `loadAssembly`: loads metadata references (shared across assemblies via
   `MetadataCache`), parses source trees, loads analyzer DLLs into a collectible
   non-locking `AssemblyLoadContext` (`NonLockingAnalyzerLoadContext`, copying DLL bytes
-  in memory so analyzer files on disk are never locked on Windows), runs
+  in memory so analyzer files on disk are never locked on Windows), leaves out Unity's
+  `MonoScriptInfoGenerator` (a list of scripts for the Unity editor, named by no code), runs
   `CSharpGeneratorDriver`, and atomically writes only content-changed `.cs` files into
   `outputDir` (deleting stale ones).
 * `updateFiles`: applies deduplicated last-write-wins source updates and removals

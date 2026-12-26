@@ -407,8 +407,9 @@ scheduler, push and pull diagnostics, range/full semantic tokens, navigation, co
 refactorings, formatting, and read-only virtual documents (`rustlyn-decompiled://` and
 `rustlyn-generated://`). When `tools/genhost` (`rustlyn-genhost`, a .NET 8 sidecar
 using `Microsoft.CodeAnalysis.CSharp`) is available, `rustlyn-lsp` executes real Roslyn
-source generators for Unity and .NET SDK workspaces with `.rustlyn-stamp` caching and
-idle auto-unload. See [lsp.md](lsp.md) and [tools/genhost/README.md](../tools/genhost/README.md).
+source generators for Unity and .NET SDK workspaces, those built in the same solution
+included, with `.rustlyn-stamp` caching and idle auto-unload. The cache and the generated
+code are in the workspace (`Library/Rustlyn`, `obj/.rustlyn`). See [lsp.md](lsp.md) and [tools/genhost/README.md](../tools/genhost/README.md).
 
 ### Diagnostics
 

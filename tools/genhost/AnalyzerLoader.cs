@@ -94,6 +94,13 @@ internal static class AnalyzerLoader
         List<ISourceGenerator> Generators,
         List<NonLockingAnalyzerLoadContext> Contexts);
 
+    /// <summary>
+    /// Unity's generator of the list of an assembly's scripts, which Unity adds to every assembly.
+    /// The editor reads the list from the built assembly, nothing in the code names it, and for a
+    /// large project it is a file of tens of megabytes: it is not run here.
+    /// </summary>
+    private const string UnityScriptList = "Unity.MonoScriptGenerator.MonoScriptInfoGenerator";
+
     public static LoadedGenerators Load(IEnumerable<string> analyzerPaths, List<string> warnings)
     {
         var generators = new List<ISourceGenerator>();
@@ -141,7 +148,7 @@ internal static class AnalyzerLoader
                     if (type is null || type.IsAbstract || type.IsInterface || type.ContainsGenericParameters)
                         continue;
 
-                    if (!HasCSharpGeneratorAttribute(type))
+                    if (!HasCSharpGeneratorAttribute(type) || type.FullName == UnityScriptList)
                         continue;
 
                     bool isIncremental = typeof(IIncrementalGenerator).IsAssignableFrom(type);

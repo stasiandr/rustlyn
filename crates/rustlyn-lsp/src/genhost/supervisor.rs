@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use rustlyn_ide::generated_code::{self, AssemblyInputs, STAMP_FILE};
 use serde::{Deserialize, Serialize};
 
 use crate::docs::OpenDocs;
-use crate::genhost::discover::{AssemblySpec, compute_assembly_stamp, discover_assemblies};
 use crate::uri::path_lookup_key;
 use crate::{log_debug, log_info, log_warn};
 
@@ -279,7 +279,7 @@ impl GenHostClient {
     /// Fails on transport or JSON errors.
     pub fn load_assembly(
         &mut self,
-        spec: &AssemblySpec,
+        spec: &AssemblyInputs,
         output_dir: &Path,
     ) -> Result<GenHostResponse, String> {
         let id = self.next_id();
@@ -371,11 +371,6 @@ impl Drop for GenHostClient {
 }
 
 // MARK: - Supervisor
-
-/// Stamp file written per assembly inside `<output_dir>/<assembly>/.rustlyn-stamp`.
-/// Storing it alongside the generated `.g.cs` files ensures that when Unity deletes
-/// `Temp/` on exit, the stamp disappears with it and triggers fresh regeneration.
-pub const STAMP_FILE_NAME: &str = ".rustlyn-stamp";
 
 /// Commands accepted by the background `GenHostSupervisor` thread.
 #[derive(Debug)]
@@ -482,6 +477,16 @@ impl GenHostHandle {
         let _ = self.tx.send(GenHostCommand::Shutdown);
     }
 
+    /// Stops the supervisor, waiting for it no longer than `deadline`. A
+    /// child left in the middle of a run ends by itself: what it reads its
+    /// requests from closes with this process.
+    pub fn shutdown_by(&mut self, deadline: Instant) {
+        self.signal_shutdown();
+        if let Some(handle) = self.thread.take() {
+            crate::scheduler::join_by(handle, deadline);
+        }
+    }
+
     /// Stops the supervisor and shuts down any running `rustlyn-genhost` child.
     pub fn shutdown(&mut self) {
         let _ = self.tx.send(GenHostCommand::Shutdown);
@@ -506,7 +511,7 @@ struct SupervisorState {
     on_generated_changed: Box<dyn Fn() + Send>,
     client: Option<GenHostClient>,
     last_used: Option<Instant>,
-    specs: HashMap<String, AssemblySpec>,
+    specs: HashMap<String, AssemblyInputs>,
     ordered_names: Vec<String>,
     source_to_assembly: HashMap<String, String>,
     resident: VecDeque<String>,
@@ -602,12 +607,21 @@ impl SupervisorState {
     }
 
     fn reload_specs(&mut self) {
-        let discovered = discover_assemblies(&self.workspace_root);
+        let discovered = generated_code::assemblies(&self.workspace_root);
         self.specs.clear();
         self.ordered_names.clear();
         self.source_to_assembly.clear();
         for spec in discovered {
             let name = spec.name.clone();
+            for project in &spec.unbuilt {
+                log_warn!(
+                    "'{name}' takes a source generator from '{}', which is not built: its code is missing until it is",
+                    project.display()
+                );
+            }
+            if spec.analyzers.is_empty() {
+                continue;
+            }
             for src in &spec.sources {
                 self.source_to_assembly
                     .insert(path_lookup_key(src), name.clone());
@@ -633,7 +647,7 @@ impl SupervisorState {
 
         let mut project_total = 0usize;
         let mut package_total = 0usize;
-        let mut stale: Vec<(String, String)> = Vec::new();
+        let mut asked: Vec<&AssemblyInputs> = Vec::new();
         for name in &self.ordered_names {
             let Some(spec) = self.specs.get(name) else {
                 continue;
@@ -645,11 +659,15 @@ impl SupervisorState {
                 continue;
             }
             project_total += 1;
-            let current_stamp = compute_assembly_stamp(spec);
-            if !stamp_matches(&self.stamp_path(name), &current_stamp) {
-                stale.push((name.clone(), current_stamp));
-            }
+            asked.push(spec);
         }
+        let stamps = generated_code::stamps(&self.workspace_root, &asked);
+        let stale: Vec<(String, String)> = asked
+            .iter()
+            .map(|spec| spec.name.clone())
+            .zip(stamps)
+            .filter(|(name, stamp)| !stamp_matches(&self.stamp_path(name), stamp))
+            .collect();
 
         if stale.is_empty() {
             log_info!(
@@ -733,7 +751,7 @@ impl SupervisorState {
             // Project assemblies are already handled on startup.
             return;
         }
-        let stamp = compute_assembly_stamp(&spec);
+        let stamp = self.stamp_of(&spec);
         if stamp_matches(&self.stamp_path(&assembly_name), &stamp) {
             return;
         }
@@ -779,7 +797,7 @@ impl SupervisorState {
                 {
                     continue;
                 }
-                let stamp = compute_assembly_stamp(&spec);
+                let stamp = self.stamp_of(&spec);
                 if stamp_matches(&self.stamp_path(&name), &stamp) {
                     continue;
                 }
@@ -801,6 +819,22 @@ impl SupervisorState {
                 (self.on_generated_changed)();
             }
             return;
+        }
+
+        // A script of Unity's written since is found where the folders of the
+        // assemblies are read again.
+        let is_new = |path: &PathBuf| {
+            path.extension()
+                .is_some_and(|end| end.eq_ignore_ascii_case("cs"))
+                && !self.source_to_assembly.contains_key(&path_lookup_key(path))
+        };
+        if self.specs.values().any(|spec| {
+            spec.described_by
+                .extension()
+                .is_some_and(|end| end == "rsp")
+        }) && paths.iter().any(is_new)
+        {
+            self.reload_specs();
         }
 
         // Map changed `.cs` paths to their owning assemblies, registering newly
@@ -826,7 +860,7 @@ impl SupervisorState {
             let Some(spec) = self.specs.get(&assembly).cloned() else {
                 continue;
             };
-            let stamp = compute_assembly_stamp(&spec);
+            let stamp = self.stamp_of(&spec);
             let is_resident = self.resident.iter().any(|n| n == &assembly);
 
             let res = if is_resident {
@@ -875,8 +909,11 @@ impl SupervisorState {
         Ok(self.client.as_mut().expect("client just initialized"))
     }
 
-    fn run_load_assembly(&mut self, spec: &AssemblySpec, stamp: &str) -> Result<bool, String> {
+    fn run_load_assembly(&mut self, spec: &AssemblyInputs, stamp: &str) -> Result<bool, String> {
         let output_dir = self.assembly_output_dir(&spec.name);
+        // Code without a stamp is not whole: the old one goes before anything
+        // is written, the new one comes when everything is.
+        let _ = std::fs::remove_file(self.stamp_path(&spec.name));
         let resp = match self.ensure_client()?.load_assembly(spec, &output_dir) {
             Ok(resp) => resp,
             Err(err) => {
@@ -947,6 +984,7 @@ impl SupervisorState {
             }
         }
 
+        let _ = std::fs::remove_file(self.stamp_path(assembly));
         let resp = match self
             .ensure_client()?
             .update_files(assembly, changed, removed)
@@ -1045,13 +1083,13 @@ impl SupervisorState {
         let mut best: Option<(usize, String, PathBuf)> = None;
         for (name, spec) in &self.specs {
             if !spec
-                .spec_file
+                .described_by
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("csproj"))
             {
                 continue;
             }
-            let Some(proj_dir) = spec.spec_file.parent() else {
+            let Some(proj_dir) = spec.described_by.parent() else {
                 continue;
             };
             let proj_key = path_lookup_key(proj_dir);
@@ -1091,7 +1129,11 @@ impl SupervisorState {
     }
 
     fn stamp_path(&self, assembly: &str) -> PathBuf {
-        self.assembly_output_dir(assembly).join(STAMP_FILE_NAME)
+        self.assembly_output_dir(assembly).join(STAMP_FILE)
+    }
+
+    fn stamp_of(&self, spec: &AssemblyInputs) -> String {
+        generated_code::stamp(&self.workspace_root, spec)
     }
 }
 
@@ -1190,34 +1232,20 @@ mod tests {
         };
         state.specs.insert(
             "Outer".to_owned(),
-            AssemblySpec {
+            AssemblyInputs {
                 name: "Outer".to_owned(),
-                spec_file: outer_proj,
-                lang_version: None,
-                nullable: None,
-                defines: Vec::new(),
-                sources: Vec::new(),
-                references: Vec::new(),
-                analyzers: Vec::new(),
-                additional_files: Vec::new(),
-                analyzer_config_files: Vec::new(),
+                described_by: outer_proj,
                 priority: 1,
+                ..AssemblyInputs::default()
             },
         );
         state.specs.insert(
             "Inner".to_owned(),
-            AssemblySpec {
+            AssemblyInputs {
                 name: "Inner".to_owned(),
-                spec_file: inner_proj,
-                lang_version: None,
-                nullable: None,
-                defines: Vec::new(),
-                sources: Vec::new(),
-                references: Vec::new(),
-                analyzers: Vec::new(),
-                additional_files: Vec::new(),
-                analyzer_config_files: Vec::new(),
+                described_by: inner_proj,
                 priority: 1,
+                ..AssemblyInputs::default()
             },
         );
 

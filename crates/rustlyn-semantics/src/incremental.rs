@@ -20,8 +20,9 @@ use rustlyn_syntax::{SyntaxKind, SyntaxTree};
 use rustlyn_text::TextSpan;
 
 use crate::compilation::{Compilation, CompilationDiagnostic, SymbolCache, has_global_using};
+use crate::declarations::DeclaringNodes;
 use crate::declare::{Declared, Declarer, TreeFacts, TreeSource};
-use crate::symbol::{Location, Symbols};
+use crate::symbol::{Location, SymbolId};
 
 /// Where each token of a file went in its edited text.
 struct Moves {
@@ -147,10 +148,10 @@ fn declared_alone(tree: &SyntaxTree) -> Declared {
 
 /// The places of `tree` in `symbols` moved, or `None` where one of them is
 /// not where any token now is.
-fn move_symbols(symbols: &mut [crate::symbol::Symbol], tree: usize, moves: &Moves) -> Option<()> {
+fn move_symbols(symbols: &mut crate::arena::Arena, tree: usize, moves: &Moves) -> Option<()> {
     let mut lost = false;
-    for symbol in symbols {
-        symbol.for_each_location(&mut |location: &mut Location| {
+    for index in 0..symbols.len() {
+        symbols[index].for_each_location(&mut |location: &mut Location| {
             if location.tree == tree {
                 match moves.span(location.span) {
                     Some(span) => location.span = span,
@@ -245,35 +246,41 @@ impl Compilation {
             }
         };
 
-        let mut kept = self.symbols.symbols.clone();
+        let mut symbols = self.symbols.clone();
         let mut lost = false;
-        for symbol in &mut kept[..self.metadata_floor] {
-            symbol.for_each_location(&mut |location: &mut Location| {
-                if moves.contains_key(&location.tree) {
-                    match span_in(location.tree, location.span) {
-                        Some(span) => location.span = span,
-                        None => lost = true,
+        let there: Vec<SymbolId> = self
+            .declared_symbols()
+            .filter(|symbol| symbol.points_into(|tree| moves.contains_key(&tree)))
+            .map(|symbol| symbol.id)
+            .collect();
+        for id in there {
+            symbols
+                .get_mut(id)
+                .for_each_location(&mut |location: &mut Location| {
+                    if moves.contains_key(&location.tree) {
+                        match span_in(location.tree, location.span) {
+                            Some(span) => location.span = span,
+                            None => lost = true,
+                        }
                     }
-                }
-            });
+                });
             if lost {
                 return None;
             }
         }
-        let symbols = Symbols::from_parts(kept, self.symbols.index.clone());
 
-        let mut declarations = HashMap::with_capacity(self.declarations.len());
-        for (&(at, span), &symbol) in &self.declarations {
-            declarations.insert((at, span_in(at, span)?), symbol);
+        let mut moved = Vec::with_capacity(moves.len());
+        for (&at, moves) in &moves {
+            let nodes = self.declarations.files()[at]
+                .iter()
+                .map(|&(span, symbol)| Some((moves.span(span)?, symbol)))
+                .collect::<Option<Vec<_>>>()?;
+            moved.push((at, nodes));
         }
-        let mut declaration_nodes = self.declaration_nodes.clone();
-        for nodes in declaration_nodes.values_mut() {
-            for (at, span) in nodes.iter_mut() {
-                if moves.contains_key(at) {
-                    *span = span_in(*at, *span)?;
-                }
-            }
-        }
+        let declarations = self
+            .declarations
+            .with_files(self.trees.len(), moved.into_iter());
+        let declaration_nodes = DeclaringNodes::new(symbols.len(), &declarations);
 
         let new_trees: HashMap<usize, &SyntaxTree> = replaced
             .iter()
@@ -348,6 +355,7 @@ impl Compilation {
             corlib_trees: self.corlib_trees,
             loaded: self.loaded.clone(),
             metadata_floor: self.metadata_floor,
+            metadata_end: self.metadata_end,
             base_types: SymbolCache::new(self.metadata_floor),
             resolving: Mutex::new(HashSet::new()),
             extensions: self.extensions.clone(),
@@ -407,7 +415,7 @@ impl Compilation {
             let mut affected: HashSet<crate::symbol::SymbolId> = HashSet::new();
             let mut by_tree: HashMap<usize, Vec<(crate::symbol::SymbolId, TextSpan)>> =
                 HashMap::new();
-            for symbol in &compilation.symbols.symbols[..compilation.metadata_floor] {
+            for symbol in compilation.declared_symbols() {
                 if symbol.kind != crate::symbol::SymbolKind::NamedType
                     || symbol.locations.is_empty()
                 {
@@ -508,7 +516,7 @@ impl Compilation {
                 other.symbols.symbols.len()
             ));
         }
-        for (mine, theirs) in self.symbols.symbols.iter().zip(&other.symbols.symbols) {
+        for (mine, theirs) in self.symbols.iter().zip(other.symbols.iter()) {
             let (mine, theirs) = (format!("{mine:?}"), format!("{theirs:?}"));
             if mine != theirs {
                 return Some(format!("symbol\n  {mine}\n  {theirs}"));
@@ -518,18 +526,10 @@ impl Compilation {
             let missing = self
                 .declarations
                 .iter()
-                .find(|(key, value)| other.declarations.get(key) != Some(value));
+                .find(|((tree, span), value)| other.declarations.get(*tree, *span) != Some(*value));
             return Some(format!("declarations differ: {missing:?}"));
         }
-        let sorted = |nodes: &HashMap<crate::symbol::SymbolId, Vec<(usize, TextSpan)>>| {
-            let mut all: Vec<_> = nodes
-                .iter()
-                .map(|(id, spans)| (id.0, spans.clone()))
-                .collect();
-            all.sort_unstable();
-            all
-        };
-        if sorted(&self.declaration_nodes) != sorted(&other.declaration_nodes) {
+        if self.declaration_nodes != other.declaration_nodes {
             return Some("declaration nodes differ".to_string());
         }
         let (mine, theirs) = (

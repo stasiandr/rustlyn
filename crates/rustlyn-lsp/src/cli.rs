@@ -2,7 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use rustlyn_ide::generated_code;
+
 use crate::log::LogLevel;
+use crate::log_warn;
 
 /// Parsed CLI configuration for `rustlyn-lsp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +111,7 @@ Usage: rustlyn-lsp --stdio [OPTIONS]
 
 Options:
   --stdio                        Communicate over stdin/stdout (default)
-  --cache-dir <path>             Override the compilation and index cache directory
+  --cache-dir <path>             Keep the compilation and the index here, not in the project
   --generated-dir <path>         Directory containing pre-generated C# source (<assembly>/**/*.cs)
   --genhost <path>               Path to rustlyn-genhost executable or DLL
   --log-level <level>            Log level: error | warn | info | debug (default: info)
@@ -116,7 +119,8 @@ Options:
   -V, --version                  Print version
 ";
 
-/// Returns the OS-appropriate base cache directory outside any workspace.
+/// Returns the OS-appropriate base cache directory outside any workspace: for
+/// what projects share, and for a project that cannot be written to.
 #[must_use]
 pub fn default_cache_base() -> PathBuf {
     #[cfg(windows)]
@@ -145,16 +149,37 @@ pub fn default_cache_base() -> PathBuf {
 }
 
 /// Resolves `(workspace_cache_dir, shared_assembly_cache_dir)` for `canonical_root`.
+///
+/// The workspace's is in the workspace itself ([`generated_code::home`]), so
+/// that it goes when the project does, or outside where the project cannot be
+/// written to. Decompiled assemblies are the same for every project and are
+/// shared by all, outside.
 #[must_use]
 pub fn resolve_cache_dirs(explicit: Option<&Path>, canonical_root: &Path) -> (PathBuf, PathBuf) {
-    match explicit {
-        Some(dir) => (dir.to_path_buf(), dir.join("assemblies")),
-        None => {
-            let base = default_cache_base();
-            let key = hash_root(canonical_root);
-            (base.join(key), base.join("assemblies"))
-        }
+    if let Some(dir) = explicit {
+        return (dir.to_path_buf(), dir.join("assemblies"));
     }
+    let base = default_cache_base();
+    let outside = base.join(hash_root(canonical_root));
+    let workspace = match generated_code::make_home(canonical_root) {
+        Ok(home) => {
+            // Where earlier versions kept it, hundreds of megabytes nobody
+            // would find again.
+            if outside.is_dir() {
+                std::thread::spawn(move || std::fs::remove_dir_all(outside));
+            }
+            home
+        }
+        Err(error) => {
+            log_warn!(
+                "cannot write to '{}' ({error}): keeping the cache in '{}'",
+                generated_code::home(canonical_root).display(),
+                outside.display()
+            );
+            outside
+        }
+    };
+    (workspace, base.join("assemblies"))
 }
 
 /// Stable 64-bit FNV-1a hash of the canonical root path (case-insensitive on Windows).
@@ -206,6 +231,24 @@ mod tests {
                 log_level: LogLevel::Debug,
             })
         );
+    }
+
+    #[test]
+    fn the_cache_is_in_the_project_unless_it_cannot_be() {
+        let root = std::env::temp_dir().join(format!("rustlyn-lsp-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("a project");
+        let (workspace, shared) = resolve_cache_dirs(None, &root);
+        assert_eq!(workspace, root.join("obj").join(".rustlyn"));
+        assert!(!shared.starts_with(&root));
+        let ignored = std::fs::read_to_string(workspace.join(".gitignore")).expect("written");
+        assert_eq!(ignored, "*\n");
+
+        std::fs::remove_dir_all(root.join("obj")).expect("removed");
+        std::fs::write(root.join("obj"), "a file is in the way").expect("written");
+        let (workspace, _) = resolve_cache_dirs(None, &root);
+        assert_eq!(workspace, default_cache_base().join(hash_root(&root)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

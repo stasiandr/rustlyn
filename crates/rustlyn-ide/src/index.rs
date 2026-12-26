@@ -30,15 +30,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustlyn_syntax::ParseOptions;
 use rustlyn_text::SourceText;
 
-use crate::cache::{Cache, Key, Layer, Lookup};
+use crate::cache::Key;
 use crate::document::Document;
+use crate::fingerprint::{Fingerprint, Stamp};
 use crate::outline::{Declaration, DeclarationKind, FileOutline, Using};
+use crate::outlines::{Keep, Kept, Outlines};
 
 /// A file as the index knows it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -227,14 +227,14 @@ impl ProjectIndex {
 
     /// Builds the index for a set of files.
     ///
-    /// Every file goes through `cache`, so a project opened a second time is
-    /// read back rather than reparsed, and a project with one file saved
-    /// reparses one file.
+    /// The outlines of files that have not changed come out of `outlines`,
+    /// so a project opened a second time is read back rather than reparsed,
+    /// and a project with one file saved reparses one file.
     #[must_use]
     pub fn build(
         root: impl Into<PathBuf>,
         paths: &[PathBuf],
-        cache: &Cache,
+        outlines: &Outlines,
         options: &ParseOptions,
     ) -> Self {
         let root = root.into();
@@ -245,23 +245,22 @@ impl ProjectIndex {
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
         );
+        let bytes = outlines.read();
+        let kept = crate::outlines::entries(&bytes, salt);
+        let stamps = if kept.is_empty() {
+            vec![None; paths.len()]
+        } else {
+            crate::session::batch_stamps(paths)
+        };
 
-        let reused = AtomicUsize::new(0);
-        let parsed = AtomicUsize::new(0);
-        let unreadable = AtomicUsize::new(0);
-
-        // One chunk per core. The work is per-file and independent, so the
-        // only shared thing is the cache, which takes its own lock.
+        // One chunk per core. The work is per-file and independent.
         let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let chunk = paths.len().div_ceil(threads.max(1)).max(1);
-        let mut outlines: Vec<Option<Arc<FileOutline>>> = Vec::new();
-
+        let mut read: Vec<Option<Outlined<'_>>> = Vec::with_capacity(paths.len());
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
-            for slice in paths.chunks(chunk) {
-                let reused = &reused;
-                let parsed = &parsed;
-                let unreadable = &unreadable;
+            for (paths, stamps) in paths.chunks(chunk).zip(stamps.chunks(chunk)) {
+                let kept = &kept;
                 // Parsing recurses as deep as the expressions it reads: the
                 // same stack as the semantic workers, not the default 2 MB.
                 let worker = std::thread::Builder::new()
@@ -270,21 +269,14 @@ impl ProjectIndex {
                 handles.push(
                     worker
                         .spawn_scoped(scope, move || {
-                            slice
+                            paths
                                 .iter()
-                                .map(|path| match outline_of(path, cache, options, salt) {
-                                    Outcome::Reused(outline) => {
-                                        reused.fetch_add(1, Ordering::Relaxed);
-                                        Some(outline)
-                                    }
-                                    Outcome::Parsed(outline) => {
-                                        parsed.fetch_add(1, Ordering::Relaxed);
-                                        Some(outline)
-                                    }
-                                    Outcome::Unreadable => {
-                                        unreadable.fetch_add(1, Ordering::Relaxed);
-                                        None
-                                    }
+                                .zip(stamps)
+                                .map(|(path, stamp)| {
+                                    let kept = kept.get(path.to_string_lossy().as_ref());
+                                    let stamp =
+                                        stamp.map(|(len, modified_ns)| Stamp { len, modified_ns });
+                                    outline_of(path, stamp, kept, options)
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -292,7 +284,7 @@ impl ProjectIndex {
                 );
             }
             for handle in handles {
-                outlines.extend(handle.join().unwrap_or_default());
+                read.extend(handle.join().unwrap_or_default());
             }
         });
 
@@ -300,16 +292,28 @@ impl ProjectIndex {
             root,
             report: BuildReport {
                 files: paths.len(),
-                reused: reused.load(Ordering::Relaxed),
-                parsed: parsed.load(Ordering::Relaxed),
-                unreadable: unreadable.load(Ordering::Relaxed),
+                ..BuildReport::default()
             },
             ..Self::default()
         };
-
-        for (path, outline) in paths.iter().zip(outlines) {
-            let Some(outline) = outline else { continue };
-            index.add(path, &outline);
+        let mut keep = Vec::with_capacity(read.len());
+        let mut changed = false;
+        for (path, outlined) in paths.iter().zip(read) {
+            let Some(outlined) = outlined else {
+                index.report.unreadable += 1;
+                continue;
+            };
+            if outlined.parsed {
+                index.report.parsed += 1;
+            } else {
+                index.report.reused += 1;
+            }
+            changed |= outlined.changed;
+            keep.push((path.as_path(), outlined.print, outlined.keep));
+            index.add(path, outlined.outline);
+        }
+        if changed || keep.len() != kept.len() {
+            outlines.write(salt, &keep);
         }
         index.build_tables();
         index
@@ -327,7 +331,7 @@ impl ProjectIndex {
             ..Self::default()
         };
         for (path, outline) in files {
-            index.add(&path, &outline);
+            index.add(&path, outline);
             index.report.files += 1;
             index.report.parsed += 1;
         }
@@ -335,22 +339,19 @@ impl ProjectIndex {
         index
     }
 
-    fn add(&mut self, path: &Path, outline: &FileOutline) {
+    fn add(&mut self, path: &Path, outline: FileOutline) {
         let relative = path.strip_prefix(&self.root).unwrap_or(path).to_path_buf();
         let file = self.files.len() as u32;
         self.files.push(IndexedFile {
             path: relative,
-            namespaces: outline.namespaces.clone(),
-            usings: outline.usings.clone(),
+            namespaces: outline.namespaces,
+            usings: outline.usings,
         });
-        for declaration in &outline.declarations {
+        for declaration in outline.declarations {
             if declaration.kind == DeclarationKind::Namespace {
                 continue; // a namespace is a scope, not something to jump to
             }
-            self.entries.push(Entry {
-                declaration: declaration.clone(),
-                file,
-            });
+            self.entries.push(Entry { declaration, file });
         }
     }
 
@@ -777,24 +778,59 @@ pub struct Span {
     pub name_start: u32,
 }
 
-enum Outcome {
-    Reused(Arc<FileOutline>),
-    Parsed(Arc<FileOutline>),
-    Unreadable,
+/// One file's outline and what is to be kept of it.
+struct Outlined<'a> {
+    outline: FileOutline,
+    print: Fingerprint,
+    keep: Keep<'a>,
+    /// Whether the file had to be parsed for it.
+    parsed: bool,
+    /// Whether what is kept is not what was: the outline, or the stamp it is
+    /// good under.
+    changed: bool,
 }
 
-/// One file's outline, from the cache when it can be.
-fn outline_of(path: &Path, cache: &Cache, options: &ParseOptions, salt: u64) -> Outcome {
-    let key = Key::new(Layer::FileSymbols, path).salted(salt);
-    match cache.lookup::<FileOutline>(&key, path) {
-        Ok(Lookup::Hit(outline)) => Outcome::Reused(outline),
-        Ok(Lookup::Miss(bytes, print)) => {
-            let document = Document::from_bytes(path, &bytes, print, 0);
-            let outline = FileOutline::of(document.source(), options);
-            Outcome::Parsed(cache.store(&key, print, outline))
-        }
-        Err(_) => Outcome::Unreadable,
+/// One file's outline: the one kept when it still stands, `None` when the
+/// file cannot be read. `stamp` is the file's now.
+fn outline_of<'a>(
+    path: &Path,
+    stamp: Option<Stamp>,
+    kept: Option<&Kept<'a>>,
+    options: &ParseOptions,
+) -> Option<Outlined<'a>> {
+    let kept_under = |print: Fingerprint, changed: bool| {
+        let kept = kept?;
+        Some(Outlined {
+            outline: kept.outline()?,
+            print,
+            keep: Keep::Old(kept.bytes),
+            parsed: false,
+            changed,
+        })
+    };
+    if let Some(kept) = kept
+        && stamp.is_some_and(|stamp| stamp.matches(kept.print.stamp))
+        && let Some(outlined) = kept_under(kept.print, false)
+    {
+        return Some(outlined);
     }
+    let (print, bytes) = Fingerprint::of_file(path).ok()?;
+    if let Some(kept) = kept
+        && kept.print.hash == print.hash
+        && kept.print.stamp.len == print.stamp.len
+        && let Some(outlined) = kept_under(print, true)
+    {
+        return Some(outlined);
+    }
+    let document = Document::from_bytes(path, &bytes, print, 0);
+    let outline = FileOutline::of(document.source(), options);
+    Some(Outlined {
+        keep: Keep::of(&outline),
+        outline,
+        print,
+        parsed: true,
+        changed: true,
+    })
 }
 
 /// A type name with its namespace and type arguments taken off.
@@ -1292,15 +1328,15 @@ mod tests {
                 )
             })
             .collect();
-        let cache = Cache::in_memory(1 << 22);
+        let outlines = Outlines::new(None);
         let options = ParseOptions::default();
 
-        let first = ProjectIndex::build(&dir.0, &paths, &cache, &options);
+        let first = ProjectIndex::build(&dir.0, &paths, &outlines, &options);
         assert_eq!(first.report().parsed, 20);
         assert_eq!(first.report().reused, 0);
         assert_eq!(first.len(), 40, "twenty types and twenty fields");
 
-        let second = ProjectIndex::build(&dir.0, &paths, &cache, &options);
+        let second = ProjectIndex::build(&dir.0, &paths, &outlines, &options);
         assert_eq!(second.report().parsed, 0, "nothing should be parsed again");
         assert_eq!(second.report().reused, 20);
         assert_eq!(second.len(), first.len());
@@ -1312,14 +1348,14 @@ mod tests {
         let paths: Vec<PathBuf> = (0..10)
             .map(|n| dir.write(&format!("F{n}.cs"), &format!("class T{n} {{ }}")))
             .collect();
-        let cache = Cache::in_memory(1 << 22);
+        let outlines = Outlines::new(None);
         let options = ParseOptions::default();
 
-        let _first = ProjectIndex::build(&dir.0, &paths, &cache, &options);
+        let _first = ProjectIndex::build(&dir.0, &paths, &outlines, &options);
         std::thread::sleep(std::time::Duration::from_millis(10));
         dir.write("F3.cs", "class T3 { public int Added; }");
 
-        let after = ProjectIndex::build(&dir.0, &paths, &cache, &options);
+        let after = ProjectIndex::build(&dir.0, &paths, &outlines, &options);
         assert_eq!(after.report().parsed, 1, "only the file that changed");
         assert_eq!(after.report().reused, 9);
         assert_eq!(after.by_name("Added").len(), 1, "and the change is in");
@@ -1330,9 +1366,14 @@ mod tests {
         let dir = TempDir::new("missing");
         let good = dir.write("Good.cs", "class Good { }");
         let missing = dir.0.join("Gone.cs");
-        let cache = Cache::in_memory(1 << 20);
+        let outlines = Outlines::new(None);
 
-        let index = ProjectIndex::build(&dir.0, &[good, missing], &cache, &ParseOptions::default());
+        let index = ProjectIndex::build(
+            &dir.0,
+            &[good, missing],
+            &outlines,
+            &ParseOptions::default(),
+        );
         assert_eq!(index.report().unreadable, 1);
         assert_eq!(index.by_name("Good").len(), 1, "the rest still indexed");
     }
@@ -1341,8 +1382,8 @@ mod tests {
     fn paths_in_the_index_are_relative_to_the_project_root() {
         let dir = TempDir::new("relative");
         let path = dir.write("Deep.cs", "class D { }");
-        let cache = Cache::in_memory(1 << 20);
-        let index = ProjectIndex::build(&dir.0, &[path], &cache, &ParseOptions::default());
+        let outlines = Outlines::new(None);
+        let index = ProjectIndex::build(&dir.0, &[path], &outlines, &ParseOptions::default());
         assert_eq!(index.files()[0].path, Path::new("Deep.cs"));
     }
 }

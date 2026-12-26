@@ -5,6 +5,7 @@
 //! every declaration into a symbol without resolving anything — because a type
 //! may be used before it is declared, in the same file or another one.
 
+mod arena;
 mod binder;
 mod body;
 mod bound;
@@ -15,11 +16,13 @@ mod constraints;
 mod conversions;
 mod corlib;
 mod decimal;
+mod declarations;
 mod declare;
 mod definite;
 mod delegates;
 mod flow;
 mod fxhash;
+mod headers;
 mod incremental;
 mod metadata;
 mod model;
@@ -33,6 +36,7 @@ mod warnings;
 pub use sha256::sha256;
 mod snapshot;
 mod source_table;
+mod splice;
 mod symbol;
 pub mod timing;
 mod trees;
@@ -58,6 +62,7 @@ pub use metadata::{ComDefault, Reference, SignatureModifier};
 pub use model::{SemanticModel, is_body_owner};
 pub use nullable::NullableContexts;
 pub use pragma::{WarningCodes, WarningState};
+pub use splice::FileEdit;
 pub use symbol::{
     Accessibility, CallerInfo, Detail, Event, Field, Local, Location, Method, MethodKind,
     Modifiers, NamedType, Parameter, Property, RefKind, Symbol, SymbolId, SymbolKind, Symbols,

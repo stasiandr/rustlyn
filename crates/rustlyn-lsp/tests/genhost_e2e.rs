@@ -9,10 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use rustlyn_lsp::genhost::{
-    AssemblySpec, GenHostClient, GenHostHandle, GenHostLaunch, STAMP_FILE_NAME,
-    discover_genhost_binary,
-};
+use rustlyn_ide::generated_code::{self, AssemblyInputs, STAMP_FILE};
+use rustlyn_lsp::genhost::{GenHostClient, GenHostHandle, GenHostLaunch, discover_genhost_binary};
 
 struct TempDir(PathBuf);
 
@@ -46,7 +44,8 @@ impl Drop for TempDir {
 
 /// Builds a tiny real Roslyn `IIncrementalGenerator` DLL into `dir/testgen/` that
 /// generates `public const string GeneratedTag = "<ClassName>";` for every
-/// partial class marked with `[AutoTag]`.
+/// partial class marked with `[AutoTag]`, and one named as Unity's generator of
+/// the list of scripts, whose output nobody should see.
 fn build_test_generator_dll(dir: &TempDir) -> PathBuf {
     dir.write(
         "testgen/NuGet.config",
@@ -101,6 +100,18 @@ public sealed class AutoTagGenerator : IIncrementalGenerator
                 name + ".AutoTag.g.cs",
                 "public partial class " + name + " { public const string GeneratedTag = \"" + name + "\"; }\n");
         });
+    }
+}
+
+namespace Unity.MonoScriptGenerator
+{
+    // By the name of the one Unity adds to every assembly, which the host leaves out.
+    [Generator(LanguageNames.CSharp)]
+    public sealed class MonoScriptInfoGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context) =>
+            context.RegisterPostInitializationOutput(static c =>
+                c.AddSource("AssemblyMonoScriptTypes.generated.cs", "internal class Listed { }"));
     }
 }
 "#,
@@ -186,9 +197,9 @@ fn genhost_load_update_content_diff_non_locking_and_unload() {
     let launch = ensure_genhost_built();
     let mut client = GenHostClient::spawn(&launch).expect("spawn rustlyn-genhost");
 
-    let spec = AssemblySpec {
+    let spec = AssemblyInputs {
         name: "TestAsm".to_owned(),
-        spec_file: dir.0.join("TestAsm.rsp"),
+        described_by: dir.0.join("TestAsm.rsp"),
         lang_version: Some("latest".to_owned()),
         nullable: None,
         defines: Vec::new(),
@@ -198,6 +209,7 @@ fn genhost_load_update_content_diff_non_locking_and_unload() {
         additional_files: Vec::new(),
         analyzer_config_files: Vec::new(),
         priority: 0,
+        unbuilt: Vec::new(),
     };
 
     // 1. Initial loadAssembly -> generates Foo.AutoTag.g.cs.
@@ -215,6 +227,11 @@ fn genhost_load_update_content_diff_non_locking_and_unload() {
         std::fs::read_to_string(&gen_file)
             .expect("read generated")
             .contains("GeneratedTag = \"Foo\"")
+    );
+
+    assert!(
+        !out_dir.join("MonoScriptInfoGenerator").exists(),
+        "Unity's list of scripts is not generated"
     );
 
     // 2. Verify analyzer DLL is NOT locked on Windows while loaded in collectible ALC.
@@ -303,7 +320,7 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
     );
 
     // 2. Unity `.rsp` fixture -> cold StartupCheck runs genhost for project assemblies
-    //    into `Temp/GeneratedCode/<Assembly>` (writing `.g.cs` + `.rustlyn-stamp`),
+    //    into the project's folder of generated code (writing `.g.cs` + `.rustlyn-stamp`),
     //    defers `Library/PackageCache` package assemblies until `notify_file_opened`,
     //    idles out after 250ms, and second supervisor skips launch due to fresh `.rustlyn-stamp`.
     let gen_dll = build_test_generator_dll(&dir);
@@ -352,13 +369,13 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
         ),
     );
 
-    let temp_generated = dir.0.join("Temp").join("GeneratedCode");
+    let generated = generated_code::folder(&dir.0);
     let _ = ensure_genhost_built();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_cb = hits.clone();
     let mut handle = GenHostHandle::start(
         dir.0.clone(),
-        temp_generated.clone(),
+        generated.clone(),
         None,
         Duration::from_millis(250),
         None,
@@ -378,14 +395,9 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
         1,
         "cold startup should notify once for project assembly"
     );
+    assert!(generated.join("Assembly-CSharp").join(STAMP_FILE).is_file());
     assert!(
-        temp_generated
-            .join("Assembly-CSharp")
-            .join(STAMP_FILE_NAME)
-            .is_file()
-    );
-    assert!(
-        temp_generated
+        generated
             .join("Assembly-CSharp")
             .join("AutoTagGenerator")
             .join("Foo.AutoTag.g.cs")
@@ -393,7 +405,7 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
     );
     // Package assembly under `Library/PackageCache` must stay deferred on startup.
     assert!(
-        !temp_generated.join("Example.Pkg").exists(),
+        !generated.join("Example.Pkg").exists(),
         "Unity package assembly should be deferred until a file in it is opened"
     );
 
@@ -408,14 +420,9 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
         2,
         "opening a file in a deferred package assembly should generate lazily"
     );
+    assert!(generated.join("Example.Pkg").join(STAMP_FILE).is_file());
     assert!(
-        temp_generated
-            .join("Example.Pkg")
-            .join(STAMP_FILE_NAME)
-            .is_file()
-    );
-    assert!(
-        temp_generated
+        generated
             .join("Example.Pkg")
             .join("AutoTagGenerator")
             .join("PkgFoo.AutoTag.g.cs")
@@ -431,7 +438,7 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
     let warm_cb = warm_hits.clone();
     let mut warm_handle = GenHostHandle::start(
         dir.0.clone(),
-        temp_generated,
+        generated,
         None,
         Duration::from_secs(60),
         None,
@@ -449,5 +456,132 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
     );
     warm_handle.shutdown();
 
-    let _ = Path::new("");
+    // A script written while no server ran, in no list of Unity's yet: the
+    // code is generated again, with that script among the sources.
+    dir.write(
+        "Assets/New/Bar.cs",
+        "[AutoTag]\npublic partial class Bar { }\n",
+    );
+    let mut handle = GenHostHandle::start(
+        dir.0.clone(),
+        generated_code::folder(&dir.0),
+        None,
+        Duration::from_secs(60),
+        None,
+        || {},
+    )
+    .expect("supervisor");
+    handle.startup_check();
+    let bar = generated_code::folder(&dir.0)
+        .join("Assembly-CSharp")
+        .join("AutoTagGenerator")
+        .join("Bar.AutoTag.g.cs");
+    wait_for(|| bar.is_file());
+
+    // And one written while it runs, which the client's watcher reports.
+    let baz = dir.write(
+        "Assets/New/Baz.cs",
+        "[AutoTag]\npublic partial class Baz { }\n",
+    );
+    handle.notify_files_changed(vec![baz], false);
+    wait_for(|| bar.with_file_name("Baz.AutoTag.g.cs").is_file());
+    let fresh = || {
+        let assembly = &generated_code::assemblies(&dir.0)[0];
+        let folder = generated_code::folder(&dir.0).join(&assembly.name);
+        generated_code::written_stamp(&folder) == Some(generated_code::stamp(&dir.0, assembly))
+    };
+    wait_for(fresh);
+    handle.shutdown();
+}
+
+/// The packages of a project whose `obj` is not in its folder are found where
+/// MSBuild says it is, and what a build writes there is not compiled.
+#[test]
+fn a_moved_obj_is_found_and_not_compiled() {
+    let moves = [
+        "<BaseIntermediateOutputPath>build/</BaseIntermediateOutputPath>",
+        "<UseArtifactsOutput>true</UseArtifactsOutput>",
+    ];
+    for (index, moved) in moves.into_iter().enumerate() {
+        let dir = TempDir::new(&format!("moved-{index}"));
+        let props = format!("<Project><PropertyGroup>{moved}</PropertyGroup></Project>");
+        dir.write("App/Directory.Build.props", &props);
+        let project = dir.write(
+            "App/App.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
+  <ItemGroup><PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" /></ItemGroup>
+</Project>
+"#,
+        );
+        let source = dir.write(
+            "App/Foo.cs",
+            "class Foo { Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree Tree; }\n",
+        );
+        let output = Command::new("dotnet")
+            .args(["build", &project.to_string_lossy(), "--nologo"])
+            .output()
+            .expect("run dotnet build");
+        assert!(output.status.success(), "{moved}: {output:?}");
+
+        let session = rustlyn_ide::Session::new(&dir.0, None, Vec::new());
+        let mut files = rustlyn_lsp::workspace_scan::discover_cs_files(&dir.0);
+        files.sort();
+        session.compile(&files);
+        let semantic = session.semantic().expect("compiled");
+        assert_eq!(semantic.paths(), [source.as_path()], "{moved}");
+        let found = session.diagnostics(&source, None).expect("answered");
+        let errors: Vec<_> = found
+            .items
+            .iter()
+            .filter(|item| item.severity == 3)
+            .collect();
+        assert!(errors.is_empty(), "{moved}: {errors:?}");
+    }
+}
+
+fn wait_for(condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !condition() {
+        assert!(Instant::now() < deadline, "it did not happen");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A solution whose generator is one of its projects, referenced as an
+/// analyzer: run as soon as it is built, into the solution's own folder.
+#[test]
+fn a_generator_of_the_solution_runs_for_the_projects_that_reference_it() {
+    let dir = TempDir::new("solution");
+    build_test_generator_dll(&dir);
+    dir.write(
+        "App/App.csproj",
+        r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\testgen\TestGen.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+</Project>
+"#,
+    );
+    dir.write(
+        "App/Foo.cs",
+        "public sealed class AutoTagAttribute : System.Attribute { }\n[AutoTag] public partial class Foo { }\n",
+    );
+    let _ = ensure_genhost_built();
+    let mut handle = GenHostHandle::start(
+        dir.0.clone(),
+        generated_code::folder(&dir.0),
+        None,
+        Duration::from_secs(60),
+        None,
+        || {},
+    )
+    .expect("supervisor");
+    handle.startup_check();
+    let written = dir
+        .0
+        .join("obj/.rustlyn/generated/App/AutoTagGenerator/Foo.AutoTag.g.cs");
+    wait_for(|| written.is_file());
+    handle.shutdown();
 }

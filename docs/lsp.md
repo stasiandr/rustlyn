@@ -26,20 +26,29 @@ target/release/rustlyn-lsp --stdio [OPTIONS]
 | Flag | Description |
 |---|---|
 | `--stdio` | Communicate over stdin/stdout (default) |
-| `--cache-dir <path>` | Override the compilation and index cache directory |
+| `--cache-dir <path>` | Keep the compilation and the index here, not in the workspace |
 | `--generated-dir <path>` | Directory with pre-generated C# sources (`<assembly>/**/*.cs`) |
 | `--genhost <path>` | Explicit path to `rustlyn-genhost` executable or `.dll` |
 | `--log-level <level>` | Stderr log verbosity: `error`, `warn`, `info` (default), or `debug` |
 | `-h`, `--help` | Print usage |
 | `-V`, `--version` | Print version |
 
-Without `--cache-dir`, caches live outside the workspace so they do not pollute git
-working trees:
+Without `--cache-dir`, everything Rustlyn keeps about a workspace is in the workspace,
+where it goes when the project does:
 
-* **Windows:** `%LOCALAPPDATA%\rustlyn\cache\<hash>` (fallback `%USERPROFILE%\AppData\Local\rustlyn\cache\<hash>`)
-* **Linux / macOS:** `$XDG_CACHE_HOME/rustlyn/<hash>` or `~/.cache/rustlyn/<hash>`
+* **Unity:** `Library/Rustlyn/`, with the generators' output in `Generated/`.
+* **Anything else:** `obj/.rustlyn/` in the workspace root, with it in `generated/`. The
+  .NET SDK compiles nothing from a folder whose name starts with a dot, even where a
+  project in the root has moved its `obj`.
 
-Shared decompiled assembly caches live beside the workspace cache in `assemblies/`.
+The folder has a `.gitignore` of its own. It may be deleted at any time, and is made
+again. Only where the workspace cannot be written to is the cache outside:
+`%LOCALAPPDATA%\rustlyn\cache\<hash>` on Windows, `$XDG_CACHE_HOME/rustlyn/<hash>` or
+`~/.cache/rustlyn/<hash>` elsewhere. Earlier versions always kept it there; what they
+left for a workspace is removed when it is opened.
+
+Decompiled assemblies are the same for every project and are shared, in `assemblies/`
+under that same folder outside.
 
 ## Threading and scheduling
 
@@ -112,7 +121,7 @@ read-only virtual URI schemes served via `workspace/textDocumentContent`:
 
 When a workspace uses Roslyn source generators, `rustlyn-lsp` runs them out-of-process
 through [`tools/genhost`](../tools/genhost/README.md) so generated types and members
-appear in diagnostics, completion, hover, and navigation without invoking MSBuild or
+appear in diagnostics, completion, hover, and navigation without a build by MSBuild or
 Unity:
 
 1. **Binary discovery order:** `--genhost <path>` → `RUSTLYN_GENHOST` environment
@@ -123,12 +132,26 @@ Unity:
    falls back to `rustlyn-ide`'s built-in `Morpeh` emulator (and `--generated-dir` if
    supplied).
 3. **Assembly discovery:** reads `Library/Bee/artifacts/<newest-dag>/*.rsp` for Unity
-   projects (skipping assemblies without `-analyzer:`), or `.csproj` +
-   `obj/project.assets.json` for .NET SDK projects. Project assemblies run ahead of
+   projects (skipping assemblies without `-analyzer:`). For .NET SDK projects, the
+   `.csproj`: its `<Analyzer>` items, the packages in `project.assets.json`, and
+   projects referenced with `OutputItemType="Analyzer"`, once they are built. Where a
+   repository moves `obj` (`BaseIntermediateOutputPath`, `UseArtifactsOutput`), MSBuild
+   is asked where it is. Project assemblies run ahead of
    package assemblies (which run lazily when opened).
-4. **Caching and lifecycle:** each assembly's inputs (analyzers, sources, defines,
-   language version, additional/config files, references) are hashed into a
-   `.rustlyn-stamp` file. Fresh assemblies skip launching the sidecar altogether. When
-   running, edits are debounced (300 ms) into incremental `updateFiles` requests, at
-   most 4 assemblies remain resident in the sidecar at once, and the sidecar unloads
-   automatically after 5 minutes of idle time to reclaim all .NET RAM.
+4. **Caching and lifecycle:** each assembly's output is in a folder of its name in the
+   workspace's own cache (see above), with a `.rustlyn-stamp` beside it: a hash of its
+   inputs (analyzers, sources, defines, language version, additional/config files,
+   references). The sources are those of Unity's last build and those in the assembly's
+   folders now, so a script Unity has not seen yet is generated for too. Fresh
+   assemblies skip launching the sidecar altogether. The stamp is removed before code is
+   written and comes last, so code without one is unfinished. When running, edits are
+   debounced (300 ms) into incremental `updateFiles` requests, at most 4 assemblies
+   remain resident in the sidecar at once, and the sidecar unloads automatically after
+   5 minutes of idle time to reclaim all .NET RAM.
+5. **Which code is compiled:** the server takes an assembly's code from its own folder,
+   or from Unity's `Temp/GeneratedCode` where it has none, without asking for the stamp:
+   until the sidecar is done with an edit no stamp matches. A session without a server
+   does ask ([editor.md](editor.md#unity-source-generators)).
+6. **Left out:** Unity's `MonoScriptInfoGenerator`, which writes a list of an assembly's
+   scripts for the Unity editor. Nothing in the code names it, and for a large project
+   it is one file of tens of megabytes.

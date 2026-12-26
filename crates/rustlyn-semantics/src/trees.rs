@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 use rustlyn_syntax::{LanguageVersion, ParseOptions, SyntaxTree, parse_with};
 use rustlyn_text::SourceText;
 
+use crate::headers::Headers;
+
 /// Independent LRU shards in [`Trees`], keeping parallel scans (`references`,
 /// `code_lens`, `obsolete`) free of global lock contention.
 const CACHE_SHARDS: usize = 16;
@@ -36,6 +38,9 @@ struct Slot {
     pinned: Option<SyntaxTree>,
     source: SourceText,
     options: Arc<ParseOptions>,
+    /// The headers of its types, where they were seen when it was parsed to
+    /// be declared and the tree let go.
+    headers: Option<Headers>,
 }
 
 /// One shard of the bounded LRU cache for lazy syntax trees.
@@ -75,7 +80,7 @@ impl Drop for KeptTrees<'_> {
             let beyond = shard.entries.len().saturating_sub(TREES_PER_SHARD);
             evicted.extend(shard.entries.drain(..beyond).map(|(_, tree)| tree));
         }
-        drop_trees_parallel(evicted);
+        crate::parallel::drop_all(evicted);
     }
 }
 
@@ -112,6 +117,7 @@ impl Trees {
                     pinned: Some(tree),
                     source,
                     options,
+                    headers: None,
                 }
             })
             .collect();
@@ -129,9 +135,11 @@ impl Trees {
     pub fn unparsed_from(trees: Vec<SyntaxTree>) -> Self {
         let mut option_sets: HashMap<(&[String], LanguageVersion), Arc<ParseOptions>> =
             HashMap::new();
+        let headers = crate::parallel::map(&trees, Headers::of);
         let slots = trees
             .iter()
-            .map(|tree| {
+            .zip(headers)
+            .map(|(tree, headers)| {
                 let source = tree.source().clone();
                 let defined = tree.defined();
                 let version = tree.language_version();
@@ -148,11 +156,12 @@ impl Trees {
                     pinned: None,
                     source,
                     options,
+                    headers,
                 }
             })
             .collect();
         drop(option_sets);
-        drop_trees_parallel(trees);
+        crate::parallel::drop_all(trees);
         Self {
             slots,
             cache: empty_cache(),
@@ -179,13 +188,26 @@ impl Trees {
     /// Files not parsed yet, each with the options it is to be parsed under.
     #[must_use]
     pub fn unparsed(sources: Vec<(SourceText, Arc<ParseOptions>)>) -> Self {
+        Self::declared(
+            sources
+                .into_iter()
+                .map(|(source, options)| (source, options, None)),
+        )
+    }
+
+    /// Files parsed and let go: each with the options it was parsed under
+    /// and the headers seen in its tree.
+    pub(crate) fn declared(
+        sources: impl IntoIterator<Item = (SourceText, Arc<ParseOptions>, Option<Headers>)>,
+    ) -> Self {
         Self {
             slots: sources
                 .into_iter()
-                .map(|(source, options)| Slot {
+                .map(|(source, options, headers)| Slot {
                     pinned: None,
                     source,
                     options,
+                    headers,
                 })
                 .collect(),
             cache: empty_cache(),
@@ -292,6 +314,20 @@ impl Trees {
         Some(parse_with(slot.source.clone(), &slot.options))
     }
 
+    /// The headers of the types of file `index` as a tree without members,
+    /// each node where the file's own tree has it — or that tree, where it
+    /// is at hand or the headers are not known.
+    #[must_use]
+    pub(crate) fn header_tree(&self, index: usize) -> Option<SyntaxTree> {
+        let slot = self.slots.get(index)?;
+        match &slot.headers {
+            Some(headers) if !self.is_parsed(index) => {
+                Some(headers.tree(&slot.source, &slot.options))
+            }
+            _ => self.get_ephemeral(index),
+        }
+    }
+
     /// The text of file `index`, without parsing it.
     #[must_use]
     pub fn source(&self, index: usize) -> Option<&SourceText> {
@@ -348,26 +384,6 @@ fn intern_options(
     options
 }
 
-/// Drops a large batch of syntax trees across worker threads so tearing down
-/// millions of CST nodes does not stall compilation on a single core.
-fn drop_trees_parallel(mut trees: Vec<SyntaxTree>) {
-    let workers = crate::parallel::threads().min(trees.len());
-    if workers <= 1 {
-        return;
-    }
-    let chunk_size = trees.len().div_ceil(workers);
-    let mut chunks = Vec::with_capacity(workers);
-    while !trees.is_empty() {
-        let split = trees.len().saturating_sub(chunk_size);
-        chunks.push(trees.split_off(split));
-    }
-    std::thread::scope(|scope| {
-        for chunk in chunks {
-            let _ = scope.spawn(move || drop(chunk));
-        }
-    });
-}
-
 impl Trees {
     /// The same trees with file `index` given by `tree`: the others are
     /// shared, pinned or cached as they were. On lazy compilations the
@@ -393,12 +409,14 @@ impl Trees {
                             ParseOptions::with_symbols(tree.defined().iter().cloned())
                                 .with_language_version(tree.language_version()),
                         ),
+                        headers: None,
                     }
                 } else {
                     Slot {
                         pinned: slot.pinned.clone(),
                         source: slot.source.clone(),
                         options: slot.options.clone(),
+                        headers: slot.headers.clone(),
                     }
                 }
             })
@@ -432,6 +450,55 @@ impl Trees {
             cache,
             keeping: AtomicUsize::new(0),
         }
+    }
+
+    /// The same trees with those of `fresh` in their places, or after the
+    /// others where they are past them.
+    pub(crate) fn with_edited(
+        &self,
+        fresh: &std::collections::BTreeMap<usize, SyntaxTree>,
+    ) -> Self {
+        let pinned = self.slots.iter().any(|slot| slot.pinned.is_some());
+        let of = |tree: &SyntaxTree| Slot {
+            pinned: pinned.then(|| tree.clone()),
+            source: tree.source().clone(),
+            options: Arc::new(
+                ParseOptions::with_symbols(tree.defined().iter().cloned())
+                    .with_language_version(tree.language_version()),
+            ),
+            headers: None,
+        };
+        let mut slots: Vec<Slot> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| match fresh.get(&index) {
+                Some(tree) => of(tree),
+                None => Slot {
+                    pinned: slot.pinned.clone(),
+                    source: slot.source.clone(),
+                    options: slot.options.clone(),
+                    headers: slot.headers.clone(),
+                },
+            })
+            .collect();
+        slots.extend(fresh.range(self.slots.len()..).map(|(_, tree)| of(tree)));
+        let trees = Self {
+            slots,
+            cache: empty_cache(),
+            keeping: AtomicUsize::new(0),
+        };
+        if !pinned {
+            for (index, tree) in fresh {
+                let mut shard = trees.cache[index % CACHE_SHARDS]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if shard.entries.len() < TREES_PER_SHARD {
+                    shard.entries.push((*index, tree.clone()));
+                }
+            }
+        }
+        trees
     }
 
     /// Every tree, parsing each that is not pinned or cached.

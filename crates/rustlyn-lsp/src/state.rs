@@ -104,6 +104,9 @@ pub struct ServerState {
     pub client_caps: ClientCaps,
     pub legend: SemanticLegend,
     pub compile_gen: AtomicU64,
+    /// Where generated code is, a folder for each assembly: see
+    /// [`rustlyn_ide::generated_code::places`].
+    pub generated_places: Vec<PathBuf>,
 }
 
 impl ServerState {
@@ -117,6 +120,7 @@ impl ServerState {
         legend: SemanticLegend,
     ) -> Self {
         Self {
+            generated_places: rustlyn_ide::generated_code::places(paths.root()),
             session,
             paths,
             virtual_docs,
@@ -403,22 +407,10 @@ impl ServerState {
         if !is_csharp_extension(&rel) {
             return None;
         }
-        let root = self.paths.root();
-        let candidates = [
-            (
-                root.join("Temp").join("GeneratedCode"),
-                root.join("Temp").join("GeneratedCode").join(&rel),
-            ),
-            (
-                root.join("obj").join("rustlyn-generated"),
-                root.join("obj").join("rustlyn-generated").join(&rel),
-            ),
-            (root.to_path_buf(), root.join(&rel)),
-        ];
         let semantic = self.session.semantic();
-        for (allowed_root, candidate) in candidates {
-            let norm = self.paths.normalize_session_path(&candidate);
-            if !self.is_allowed_generated_candidate(&norm, &allowed_root, semantic.as_deref()) {
+        for allowed_root in self.generated_roots() {
+            let norm = self.paths.normalize_session_path(&allowed_root.join(&rel));
+            if !self.is_allowed_generated_candidate(&norm, allowed_root, semantic.as_deref()) {
                 continue;
             }
             self.virtual_docs.register_generated(uri, &norm);
@@ -458,9 +450,7 @@ impl ServerState {
         if semantic.is_some_and(|s| s.is_generated(path)) {
             return true;
         }
-        let root = self.paths.root();
-        let is_dedicated_gen_dir = allowed_root == root.join("Temp").join("GeneratedCode")
-            || allowed_root == root.join("obj").join("rustlyn-generated");
+        let is_dedicated_gen_dir = allowed_root != self.paths.root();
         is_dedicated_gen_dir
             && (semantic.is_some_and(|s| s.text(path).is_some())
                 || (self.session.is_generated(path) && path.is_file()))
@@ -468,15 +458,26 @@ impl ServerState {
 
     fn is_allowed_generated_path(&self, path: &Path) -> bool {
         let semantic = self.session.semantic();
-        let root = self.paths.root();
-        let allowed_roots = [
-            root.join("Temp").join("GeneratedCode"),
-            root.join("obj").join("rustlyn-generated"),
-            root.to_path_buf(),
-        ];
-        allowed_roots
-            .iter()
+        self.generated_roots()
             .any(|allowed| self.is_allowed_generated_candidate(path, allowed, semantic.as_deref()))
+    }
+
+    /// What the path of a generated document is relative to: a place of
+    /// generated code, or else the workspace.
+    fn generated_roots(&self) -> impl Iterator<Item = &Path> {
+        self.generated_places
+            .iter()
+            .map(PathBuf::as_path)
+            .chain([self.paths.root()])
+    }
+
+    /// Whether `path` is in a place of generated code.
+    #[must_use]
+    pub fn is_in_generated_place(&self, path: &Path) -> bool {
+        let path = path_lookup_key(path);
+        self.generated_places
+            .iter()
+            .any(|place| Path::new(&path).starts_with(path_lookup_key(place)))
     }
 
     /// Converts a `rustlyn_ide::Location` into an LSP `Location`, routing
@@ -514,14 +515,16 @@ impl ServerState {
         if is_gen {
             let session = &self.session;
             let abs_clone = abs.clone();
-            return self
-                .virtual_docs
-                .uri_for_generated(self.paths.root(), &abs, || {
+            return self.virtual_docs.uri_for_generated(
+                &self.generated_roots().collect::<Vec<_>>(),
+                &abs,
+                || {
                     session
                         .semantic()
                         .and_then(|s| s.text(&abs_clone).map(str::to_owned))
                         .or_else(|| std::fs::read_to_string(&abs_clone).ok())
-                });
+                },
+            );
         }
 
         path_to_file_uri(&abs)

@@ -410,6 +410,10 @@ impl SourceGenerator for Morpeh {
         1
     }
 
+    fn reads_bodies(&self) -> bool {
+        false
+    }
+
     fn generate(&self, input: &GeneratorInput<'_>) -> Vec<GeneratedSource> {
         // Nothing to do for a program that does not mention Morpeh's
         // attributes, which is cheaper to find out than the structs.
@@ -716,6 +720,7 @@ mod tests {
             kind: ProjectKind::Folder,
             projects: 0,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),

@@ -47,9 +47,10 @@ on demand.
 
 **Editor layer.** Body-only edits already update the compilation incrementally without
 redeclaring untouched files (`Compilation::with_trees_replaced`, including on lazy and
-snapshot-reloaded compilations), while edits that change declarations still run a
-declaration pass over the project (per-file declarations followed by a merge would make
-declaration edits proportional to the edit too). Tuple element names in positional
+snapshot-reloaded compilations), and edits that change declarations declare the edited
+files again (`Compilation::with_files_edited`). Files with records, primary constructors,
+extension blocks or top-level statements still take a declaration pass over the project.
+Tuple element names in positional
 patterns (`(checked: true, _)`) and `nameof` inside attributes are not bound.
 
 **Analyzers.** `rustlyn-analyzer` ([analyzer.md](analyzer.md)): the value graph and
@@ -214,3 +215,4 @@ tree and byte offsets.
 | 151 | A captured variable is fresh each time the scope that declares it is entered: a closure class per block, loop iteration, `catch`, `using`, `switch` and lambda call, nested to any depth, in iterators and `async` methods and closures too | done |
 | 152 | Large-project & Windows performance: single parallel `UnityScan`, `generated-files.bin` cache, `batch_stamps` warm validation, streaming parse & snapshots (1 MiB buffer), bounded sharded LRU (512 trees), incremental `with_trees_replaced` on lazy/reloaded snapshots, persisted `obsolete`/`priority`/`source_derivation` tables, streaming references with assembly-graph pruning & 3-wave affinity, and decompiled assembly navigation | done |
 | 153 | Cross-platform C# Language Server (`rustlyn-lsp`, LSP 3.17/3.18, 4-lane scheduler, push/pull diagnostics, virtual `rustlyn-decompiled://` & `rustlyn-generated://` docs) and out-of-process .NET 8 Roslyn source generator sidecar (`tools/genhost`) | done |
+| 154 | The cache and generated code in the project (`Library/Rustlyn`, `obj/.rustlyn`), read only while they are of the sources as they are; derivation map from type headers, one outline file, a server that exits at once; generators that are projects of the solution, `obj` where MSBuild says it is | done |

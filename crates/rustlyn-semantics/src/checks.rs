@@ -117,10 +117,7 @@ impl Checker<'_> {
         let compilation = self.compilation;
         let symbols = compilation.symbols();
         let mut sink = Diagnostics::new();
-        for symbol in symbols.iter() {
-            if compilation.is_from_metadata(symbol.id) {
-                break;
-            }
+        for symbol in compilation.declared_symbols() {
             match &symbol.detail {
                 Detail::NamedType(detail) => {
                     for base in detail
@@ -1153,10 +1150,7 @@ impl Checker<'_> {
         // A circle is found by working a member of it out, so every
         // constant of the files checked is, which caches what the bodies
         // and the emitter ask for next.
-        for symbol in symbols.iter() {
-            if compilation.is_from_metadata(symbol.id) {
-                break;
-            }
+        for symbol in compilation.declared_symbols() {
             if symbol.kind != SymbolKind::Field
                 || compilation.is_from_corlib(symbol.id)
                 || !symbol
@@ -1199,10 +1193,7 @@ impl Checker<'_> {
     fn enumerators(&mut self) {
         let compilation = self.compilation;
         let symbols = compilation.symbols();
-        for symbol in symbols.iter() {
-            if compilation.is_from_metadata(symbol.id) {
-                break;
-            }
+        for symbol in compilation.declared_symbols() {
             if symbol.kind != SymbolKind::NamedType
                 || compilation.is_from_corlib(symbol.id)
                 || symbol.type_kind() != Some(TypeKind::Enum)
@@ -1261,11 +1252,7 @@ impl Checker<'_> {
 
     fn types(&mut self) {
         let compilation = self.compilation;
-        let symbols = compilation.symbols();
-        for symbol in symbols.iter() {
-            if compilation.is_from_metadata(symbol.id) {
-                break;
-            }
+        for symbol in compilation.declared_symbols() {
             if symbol.kind != SymbolKind::NamedType
                 || compilation.is_from_corlib(symbol.id)
                 || !symbol
